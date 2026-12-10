@@ -3,7 +3,7 @@
   <h1>Run Board (<code>run-board</code>)</h1>
   <p>Real-time background &amp; remote task monitor for Google Antigravity — track GPU training, remote jobs, file transfers, builds, and long-running scripts.</p>
   <p>
-    <img alt="Version" src="https://img.shields.io/badge/version-0.1.8-blue" />
+    <img alt="Version" src="https://img.shields.io/badge/version-0.1.9-blue" />
     <img alt="Platform" src="https://img.shields.io/badge/Antigravity-Plugin%20%2B%20MCP%20App-6366f1" />
     <img alt="Node" src="https://img.shields.io/badge/node-%3E%3D20-16a34a" />
     <img alt="License" src="https://img.shields.io/badge/license-MIT-green" />
@@ -86,7 +86,7 @@
 
 ### Option 1: From Release Archive (Recommended)
 
-1. Download `run-board-v0.1.8.zip` from [Releases](https://github.com/ljs-2002/agy-run-board/releases).
+1. Download `run-board-v0.1.9.zip` from [Releases](https://github.com/ljs-2002/agy-run-board/releases).
 2. Extract the `run-board/` folder into Antigravity's global plugins directory on the host where the agent backend executes:
    - **Windows**: `C:\Users\<YourName>\.gemini\config\plugins\run-board\`
    - **macOS / Linux**: `~/.gemini/config/plugins/run-board/`
@@ -188,6 +188,7 @@ rb_emit({
 | `RB_PROGRESS` | `1` | Signals lightweight telemetry output is enabled |
 | `RUN_BOARD_TASK_ID` | `<task_id>` | Unique plugin-allocated ID for the active card |
 | `RB_STAGE_PLAN` | `declared \| observed` | Indicates whether stages were declared upfront |
+| `RCLONE_STATS_LOG_LEVEL` / `RCLONE_STATS` / `RCLONE_STATS_ONE_LINE` | `NOTICE` / `2s` / `true` | Ensures `rclone` emits parseable progress without requiring `-v` or `--progress` |
 
 ---
 
@@ -211,7 +212,7 @@ npm test            # Runs full unit & MCP E2E suite (31 tests)
 npm run pack        # Builds, syncs, and creates release/run-board-v<version>.zip
 ```
 
-> **Automated Releases (GitHub Actions)**: Pushing a `v*` tag matching `plugin.json` (e.g. `git tag v0.1.8 && git push origin v0.1.8`) triggers [`.github/workflows/release.yml`](.github/workflows/release.yml) to run typecheck/build/tests, pack `run-board-v<version>.zip` + `SHA256SUMS.txt`, and publish the GitHub Release automatically.
+> **Automated Releases (GitHub Actions)**: Pushing a `v*` tag matching `plugin.json` (e.g. `git tag v0.1.9 && git push origin v0.1.9`) triggers [`.github/workflows/release.yml`](.github/workflows/release.yml) to run typecheck/build/tests, pack `run-board-v<version>.zip` + `SHA256SUMS.txt`, and publish the GitHub Release automatically.
 
 ### Repository Structure
 

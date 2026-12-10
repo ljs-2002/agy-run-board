@@ -652,7 +652,7 @@ test('rb.cjs injects PYTHONUNBUFFERED/RUN_BOARD env vars and emits 1-line hint o
         '--',
         'node',
         '-e',
-        'console.log(JSON.stringify({py:process.env.PYTHONUNBUFFERED,rb:process.env.RUN_BOARD,rbp:process.env.RB_PROGRESS,id:process.env.RUN_BOARD_TASK_ID,plan:process.env.RB_STAGE_PLAN}))',
+        'console.log(JSON.stringify({py:process.env.PYTHONUNBUFFERED,rb:process.env.RUN_BOARD,rbp:process.env.RB_PROGRESS,id:process.env.RUN_BOARD_TASK_ID,plan:process.env.RB_STAGE_PLAN,rl:process.env.RCLONE_STATS_LOG_LEVEL,rs:process.env.RCLONE_STATS,ro:process.env.RCLONE_STATS_ONE_LINE}))',
       ],
       {
         encoding: 'utf8',
@@ -666,6 +666,9 @@ test('rb.cjs injects PYTHONUNBUFFERED/RUN_BOARD env vars and emits 1-line hint o
     assert.equal(envOut.rb, '1');
     assert.equal(envOut.rbp, '1');
     assert.equal(envOut.plan, 'declared');
+    assert.equal(envOut.rl, 'NOTICE');
+    assert.equal(envOut.rs, '2s');
+    assert.equal(envOut.ro, 'true');
     assert.ok(envOut.id && store.getTask(envOut.id), 'RUN_BOARD_TASK_ID must match stored task');
 
     // 2. Silent observed exec with RUN_BOARD_HINT_SEC=0 emits 1-line feedback hint and RB_STAGE_PLAN=observed

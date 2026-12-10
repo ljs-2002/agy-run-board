@@ -416,3 +416,26 @@ test('expands semantic iteration progress (Trial/Model/Fold/Batch) while ignorin
   assert.equal(task.stages[0].sub.round.cur, 1);
   assert.equal(task.stages[0].sub.round.total, 4);
 });
+
+test('rclone sub-GB MiB lines preserve precision and respect multi-stage declared transfer progress', () => {
+  const parser = new LineTelemetryParser();
+  const task = makeTask({
+    source: 'transfer',
+    stagePlan: 'declared',
+    stages: [
+      { name: 'Pack', status: 'done', dur: 20, progress: 1 },
+      { name: 'Upload', status: 'running', progress: 0 },
+      { name: 'Verify', status: 'pending' },
+    ],
+  });
+
+  parser.parseLine(task, '2026/12/10 18:17:22 NOTICE:   120.500 MiB / 420.000 MiB, 29%, 18.420 MiB/s, ETA 16s');
+  assert.ok(task.resources && task.resources.kind === 'transfer');
+  assert.ok(task.resources.done > 0.11 && task.resources.done < 0.125, `expected ~0.1177 GB, got ${task.resources.done}`);
+  assert.ok(task.resources.total > 0.40 && task.resources.total < 0.42, `expected ~0.4102 GB, got ${task.resources.total}`);
+  assert.equal(task.resources.speed, 18.4);
+  assert.equal(task.resources.history.length, 1);
+  assert.equal(task.stages[1].progress, 0.29);
+  // Multi-stage 3-step declared task must reflect ~ (1 + 0.29) / 3 = 0.43 overall, not clobber to 0.29
+  assert.ok(task.progress > 0.42 && task.progress < 0.44, `expected ~0.43 overall, got ${task.progress}`);
+});

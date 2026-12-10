@@ -279,6 +279,9 @@ function buildChildEnv(task: TaskRecord): NodeJS.ProcessEnv {
     RB_PROGRESS: '1',
     RUN_BOARD_TASK_ID: task.id,
     RB_STAGE_PLAN: task.stagePlan === 'declared' ? 'declared' : 'observed',
+    RCLONE_STATS_LOG_LEVEL: process.env.RCLONE_STATS_LOG_LEVEL || 'NOTICE',
+    RCLONE_STATS: process.env.RCLONE_STATS || '2s',
+    RCLONE_STATS_ONE_LINE: process.env.RCLONE_STATS_ONE_LINE || 'true',
   };
 }
 

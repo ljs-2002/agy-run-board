@@ -29,6 +29,7 @@ Whether launched explicitly via `rb.cjs run` or captured by the hook (`rb.cjs ex
 - `RUN_BOARD=1`, `RB_PROGRESS=1`
 - `RUN_BOARD_TASK_ID=<id>`
 - `RB_STAGE_PLAN=declared|observed`
+- `RCLONE_STATS_LOG_LEVEL=NOTICE`, `RCLONE_STATS=2s`, `RCLONE_STATS_ONE_LINE=true` (ensures `rclone` emits parseable progress without requiring `-v` or `--progress`)
 
 Scripts should detect `RUN_BOARD=1` (or emit unconditionally) and never depend on manual `export` flags.
 

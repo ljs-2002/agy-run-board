@@ -104,6 +104,14 @@ const clamp = (v: number, a: number, b: number) => Math.min(b, Math.max(a, v));
 const pad = (n: number) => String(n).padStart(2, '0');
 const pct = (p: number | null | undefined) => `${Math.round(clamp(p ?? 0, 0, 1) * 100)}%`;
 const fmt1 = (n: number) => (Math.round((n || 0) * 10) / 10).toFixed(1);
+function fmtTransferGB(gb: number): string {
+  if (!gb || gb <= 0) return '0 MB';
+  if (gb < 1) {
+    const mb = gb * 1024;
+    return mb >= 10 ? `${Math.round(mb)} MB` : `${fmt1(mb)} MB`;
+  }
+  return `${fmt1(gb)} GB`;
+}
 
 function fmtDur(sec: number | null | undefined): string {
   sec = Math.max(0, Math.round(sec || 0));
@@ -295,11 +303,11 @@ function cardMetricSegs(t: TaskRecord): MetaSeg[] {
   }
   if (r && r.kind === 'transfer') {
     if (t.status === 'done') {
-      const seg: MetaSeg[] = [{ text: `${fmt1(r.total)} GB` }, { text: `avg ${fmt1(r.avg)} MB/s` }];
+      const seg: MetaSeg[] = [{ text: fmtTransferGB(r.total) }, { text: `avg ${fmt1(r.avg)} MB/s` }];
       if (r.transfers) seg.push({ text: `${r.transfers} 并发` });
       return seg;
     }
-    const seg: MetaSeg[] = [{ text: `${fmt1(r.speed)} MB/s` }, { text: `${fmt1(r.done)} / ${fmt1(r.total)} GB` }];
+    const seg: MetaSeg[] = [{ text: `${fmt1(r.speed)} MB/s` }, { text: `${fmtTransferGB(r.done)} / ${fmtTransferGB(r.total)}` }];
     if (r.transfers) seg.push({ text: `${r.transfers} 并发` });
     return seg;
   }
@@ -526,10 +534,10 @@ function renderResources(t: TaskRecord): string {
           <div class="tx3 small mono">峰值 ${fmt1(r.peak)} · 平均 ${fmt1(r.avg)} MB/s</div></div>
         ${sparkline(r.history)}
       </div>
-      ${meter('已传输', `${fmt1(r.done)} / ${fmt1(r.total)} GB · ${pct(tp)}`, tp, done ? 'success' : 'info')}
+      ${meter('已传输', `${fmtTransferGB(r.done)} / ${fmtTransferGB(r.total)} · ${pct(tp)}`, tp, done ? 'success' : 'info')}
       <div class="stats cols-3">
         ${stat('并发', r.transfers ? `${r.transfers} transfers` : 'default', r.chunk ? `chunk ${r.chunk}` : '')}
-        ${stat('剩余', `${fmt1(Math.max(0, r.total - r.done))} GB`, done ? '—' : `ETA ${fmtEta(t.eta)}`)}
+        ${stat('剩余', fmtTransferGB(Math.max(0, r.total - r.done)), done ? '—' : `ETA ${fmtEta(t.eta)}`)}
         ${stat('重试', String(r.retries || 0), r.retries ? 'rate limit / retry' : '无', r.retries ? 'warning' : '')}
       </div>
       ${r.src && r.dest ? `<div class="path mono"><span>${esc(r.src)}</span>${icon('arrowRight', 12)}<span>${esc(r.dest)}</span></div>` : ''}
@@ -808,7 +816,7 @@ function renderSettings(): string {
           </div>
         </div>
       </div>
-      <div class="dr-foot"><span>设置自动保存于本地</span><span class="mono">run-board v0.1.8</span></div>
+      <div class="dr-foot"><span>设置自动保存于本地</span><span class="mono">run-board v0.1.9</span></div>
     </aside>
   </div>`;
 }
@@ -928,7 +936,7 @@ function render(): void {
 /* =====================================================================
    MCP APP CLIENT & DATA SYNC
    ===================================================================== */
-const app = new App({ name: 'Run Board', version: '0.1.8' });
+const app = new App({ name: 'Run Board', version: '0.1.9' });
 let isFetching = false;
 let pollTimer: number | null = null;
 let fetchingLogId: string | null = null;

@@ -1070,8 +1070,8 @@ export class LineTelemetryParser {
 
       if (task.source === 'transfer' || !task.resources || task.resources.kind === 'transfer') {
         const xfer = ensureTransferResource(task);
-        xfer.done = Math.round(doneGB * 100) / 100;
-        xfer.total = Math.round(totalGB * 100) / 100;
+        xfer.done = Math.round(doneGB * 10000) / 10000;
+        xfer.total = Math.round(totalGB * 10000) / 10000;
         xfer.speed = Math.round(speedMBs * 10) / 10;
         xfer.peak = Math.max(xfer.peak, xfer.speed);
         xfer.history.push(xfer.speed);
@@ -1093,11 +1093,14 @@ export class LineTelemetryParser {
         st.eta = etaSec;
         st.metric = `${speedMBs.toFixed(1)} MB/s`;
       }
-      if (task.source === 'transfer') {
+      if (task.source === 'transfer' && (task.stagePlan !== 'declared' || task.stages.length <= 1)) {
         task.progress = totalGB > 0 ? clamp01(doneGB / totalGB) : p;
         task.eta = etaSec;
       } else {
         recalcTaskProgress(task);
+        if (etaSec > 0 && task.stagePlan !== 'declared') {
+          task.eta = etaSec;
+        }
       }
       task.updatedAt = now;
       return { changed: true };

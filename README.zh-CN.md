@@ -3,7 +3,7 @@
   <h1>Run Board (<code>run-board</code>)</h1>
   <p>面向 Google Antigravity 的实时后台与远端任务看板插件 — 专为 GPU 训练、远端任务、大文件传输、编译构建及长耗时脚本打造。</p>
   <p>
-    <img alt="Version" src="https://img.shields.io/badge/version-0.1.8-blue" />
+    <img alt="Version" src="https://img.shields.io/badge/version-0.1.9-blue" />
     <img alt="Platform" src="https://img.shields.io/badge/Antigravity-Plugin%20%2B%20MCP%20App-6366f1" />
     <img alt="Node" src="https://img.shields.io/badge/node-%3E%3D20-16a34a" />
     <img alt="License" src="https://img.shields.io/badge/license-MIT-green" />
@@ -86,7 +86,7 @@
 
 ### 方式一：通过 Release 压缩包安装（推荐）
 
-1. 从 [Releases](https://github.com/ljs-2002/agy-run-board/releases) 页面下载 `run-board-v0.1.8.zip`。
+1. 从 [Releases](https://github.com/ljs-2002/agy-run-board/releases) 页面下载 `run-board-v0.1.9.zip`。
 2. 将压缩包内的 `run-board/` 文件夹解压到 **Agent 后端实际运行机器** 的 Antigravity 全局插件目录中：
    - **Windows**：`C:\Users\<你的用户名>\.gemini\config\plugins\run-board\`
    - **macOS / Linux**：`~/.gemini/config/plugins/run-board/`
@@ -188,6 +188,7 @@ rb_emit({
 | `RB_PROGRESS` | `1` | 启用轻量进度上报标识 |
 | `RUN_BOARD_TASK_ID` | `<task_id>` | 当前任务卡片对应的插件唯一 ID |
 | `RB_STAGE_PLAN` | `declared \| observed` | 指示外层 CLI 是否已预声明完整阶段计划 |
+| `RCLONE_STATS_LOG_LEVEL` / `RCLONE_STATS` / `RCLONE_STATS_ONE_LINE` | `NOTICE` / `2s` / `true` | 让 `rclone` 即使未显式传 `-v`/`--progress` 也能默认输出可解析速率与进度 |
 
 ---
 
@@ -213,7 +214,7 @@ npm run pack        # 构建、同步并生成 release/run-board-v<version>.zip
 
 > **GitHub Actions 自动 CI/CD**：
 > - 每次 `push` / PR 到 `main` 分支会触发 [`.github/workflows/ci.yml`](.github/workflows/ci.yml) 在 Ubuntu 与 Windows 双平台运行 `typecheck`、`build:only` 与全部测试。
-> - 推送与 `plugin.json` 版本号一致的 `v*` 标签（例如 `git tag v0.1.8 && git push origin v0.1.8`）会自动触发 [`.github/workflows/release.yml`](.github/workflows/release.yml) 完成测试、打包 `run-board-v<version>.zip` 与 `SHA256SUMS.txt` 并发布 GitHub Release。
+> - 推送与 `plugin.json` 版本号一致的 `v*` 标签（例如 `git tag v0.1.9 && git push origin v0.1.9`）会自动触发 [`.github/workflows/release.yml`](.github/workflows/release.yml) 完成测试、打包 `run-board-v<version>.zip` 与 `SHA256SUMS.txt` 并发布 GitHub Release。
 
 ### 仓库结构
 

@@ -54,7 +54,7 @@ function summarizeTaskForList(task: TaskRecord, includeLogs: boolean): TaskRecor
 export function createRunBoardServer(store: RunBoardStore, pluginRoot: string): McpServer {
   const server = new McpServer({
     name: 'run-board',
-    version: '0.1.8',
+    version: '0.1.9',
   });
 
   // 1. UI HTML resource
