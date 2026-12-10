@@ -8,6 +8,7 @@ import {
   pushHighlight,
   pushLogLine,
   recalcTaskProgress,
+  registerWatchRules,
 } from '../shared/parser.js';
 import {
   RunBoardStore,
@@ -16,7 +17,7 @@ import {
   resolvePluginRoot,
   sanitizeTaskId,
 } from '../shared/store.js';
-import { ExecSpec, TaskRecord, TaskSource, TaskStage } from '../shared/types.js';
+import { ExecSpec, LogWatchRule, TaskRecord, TaskSource, TaskStage } from '../shared/types.js';
 
 interface ParsedClassification {
   source: TaskSource;
@@ -232,14 +233,74 @@ export function parseDeclaredStages(stagesCsv?: string, stagesJson?: string): Ta
   return null;
 }
 
+function parseWatchLogFlags(
+  rawList: string[],
+  defaultUnit?: string,
+  defaultTarget?: string,
+): LogWatchRule[] {
+  const rules: LogWatchRule[] = [];
+  const validTarget = (t?: string): LogWatchRule['target'] =>
+    t === 'sub' || t === 'stage' || t === 'auto' ? t : undefined;
+
+  for (const raw of rawList) {
+    const trimmed = raw.trim();
+    if (!trimmed) continue;
+    if (trimmed.startsWith('{')) {
+      try {
+        const obj = JSON.parse(trimmed) as Record<string, unknown>;
+        if (typeof obj.regex === 'string' && obj.regex.trim()) {
+          new RegExp(obj.regex.trim(), 'i');
+          rules.push({
+            regex: obj.regex.trim(),
+            unit: typeof obj.unit === 'string' && obj.unit.trim() ? obj.unit.trim() : defaultUnit,
+            target: validTarget(typeof obj.target === 'string' ? obj.target : defaultTarget),
+            mode:
+              obj.mode === 'ratio' || obj.mode === 'pct' || obj.mode === 'auto'
+                ? obj.mode
+                : undefined,
+          });
+          continue;
+        }
+      } catch (err) {
+        process.stderr.write(
+          `[run-board] WARN: invalid --watch-log JSON/regex "${trimmed}" (${err instanceof Error ? err.message : String(err)}); ignoring.\n`,
+        );
+        continue;
+      }
+    }
+    const parts = trimmed.split('::');
+    const regex = parts[0].trim();
+    if (!regex) continue;
+    try {
+      new RegExp(regex, 'i');
+    } catch (err) {
+      process.stderr.write(
+        `[run-board] WARN: invalid --watch-log regex "${regex}" (${err instanceof Error ? err.message : String(err)}); ignoring.\n`,
+      );
+      continue;
+    }
+    const unit = (parts[1] && parts[1].trim()) || defaultUnit;
+    const target = validTarget((parts[2] && parts[2].trim()) || defaultTarget);
+    rules.push({ regex, unit, target });
+  }
+  return rules;
+}
+
 function parseArgs(argv: string[]): {
   subcmd: string;
   flags: Record<string, string>;
+  multiFlags: Record<string, string[]>;
   rest: string[];
 } {
   const subcmd = argv[0] || '';
   const flags: Record<string, string> = {};
+  const multiFlags: Record<string, string[]> = {};
   const rest: string[] = [];
+  const pushFlag = (k: string, v: string) => {
+    flags[k] = v;
+    if (!multiFlags[k]) multiFlags[k] = [];
+    multiFlags[k].push(v);
+  };
   for (let i = 1; i < argv.length; i++) {
     const tok = argv[i];
     if (tok === '--') {
@@ -249,21 +310,21 @@ function parseArgs(argv: string[]): {
     if (tok.startsWith('--')) {
       const eq = tok.indexOf('=');
       if (eq >= 0) {
-        flags[tok.slice(2, eq)] = tok.slice(eq + 1);
+        pushFlag(tok.slice(2, eq), tok.slice(eq + 1));
       } else {
         const next = argv[i + 1];
         if (next !== undefined && !next.startsWith('--')) {
-          flags[tok.slice(2)] = next;
+          pushFlag(tok.slice(2), next);
           i++;
         } else {
-          flags[tok.slice(2)] = 'true';
+          pushFlag(tok.slice(2), 'true');
         }
       }
     } else {
       rest.push(tok);
     }
   }
-  return { subcmd, flags, rest };
+  return { subcmd, flags, multiFlags, rest };
 }
 
 function quoteShellArg(arg: string): string {
@@ -369,6 +430,7 @@ async function runTrackedCommand(
     title?: string;
     stageHint?: string;
     declaredStages?: TaskStage[] | null;
+    watchRules?: LogWatchRule[];
     directCmd?: string[];
     announceTaskId?: boolean;
     deferMs?: number;
@@ -461,6 +523,7 @@ async function runTrackedCommand(
       ownerPid: process.pid,
       groupKey: forkedDueToCollision ? undefined : effectiveGroup,
       stagePlan: hasDeclared ? 'declared' : 'observed',
+      watchRules: opts.watchRules?.length ? [...opts.watchRules] : undefined,
       resources: null,
       stages,
       kpis: [],
@@ -480,6 +543,9 @@ async function runTrackedCommand(
     if (opts.declaredStages?.length && task.stagePlan !== 'declared') {
       task.stagePlan = 'declared';
       task.stages = opts.declaredStages.map((s) => ({ ...s }));
+    }
+    if (opts.watchRules?.length) {
+      registerWatchRules(task, opts.watchRules);
     }
   }
 
@@ -572,6 +638,30 @@ async function runTrackedCommand(
   let lastCuSyncAt = 0;
   let gpuProbeStarted = false;
 
+  const progressSnapshot = (t: TaskRecord): string => {
+    const idx = t.stages.findIndex((s) => s.status === 'running');
+    const st = idx >= 0 ? t.stages[idx] : t.stages[t.stages.length - 1];
+    const subProg = st?.sub?.progress ?? '';
+    return `${idx}:${st?.status ?? ''}:${st?.progress ?? ''}:${subProg}:${t.progress ?? ''}`;
+  };
+  let lastProgressKey = progressSnapshot(task);
+  let lastProgressAt = startMono;
+  let maxSilentGapSec = 0;
+  let maxSilentStageName = '';
+  const noteProgressChange = (ts: number) => {
+    const key = progressSnapshot(task!);
+    if (key !== lastProgressKey) {
+      const gapSec = (ts - lastProgressAt) / 1000;
+      if (gapSec > maxSilentGapSec) {
+        maxSilentGapSec = gapSec;
+        const st = task!.stages.find((s) => s.status === 'running') || task!.stages[task!.stages.length - 1];
+        maxSilentStageName = st?.name || '';
+      }
+      lastProgressKey = key;
+      lastProgressAt = ts;
+    }
+  };
+
   const persistTaskSafe = () => {
     if (!materialized || deletedExternally) return;
     if (!fs.existsSync(store.taskPath(task!.id))) {
@@ -659,6 +749,7 @@ async function runTrackedCommand(
     for (const line of parts) {
       if (!line.trim()) continue;
       const res = parser.parseLine(task!, line, lineTs);
+      noteProgressChange(lineTs);
       if (res.cuUpdate) {
         store.saveColabMeta({ cu: res.cuUpdate.cu, updatedAt: lineTs, raw: res.cuUpdate.raw });
       }
@@ -711,6 +802,7 @@ async function runTrackedCommand(
   for (const tail of [bufOut, bufErr]) {
     if (tail.trim()) {
       const res = parser.parseLine(task, tail, endTs);
+      noteProgressChange(endTs);
       if (!materialized && (res.suppressedLog || task.resources != null || task.stages.length > 0)) {
         materialize();
       }
@@ -809,15 +901,29 @@ async function runTrackedCommand(
     pushLogLine(task, 'error', `[run-board] ✗ exited with code ${exitCode}`, endTs);
   }
 
+  const tailGapSec = (endTs - lastProgressAt) / 1000;
+  if (tailGapSec > maxSilentGapSec) {
+    maxSilentGapSec = tailGapSec;
+    const st = task.stages.find((s) => s.status === 'running') || task.stages[task.stages.length - 1];
+    maxSilentStageName = st?.name || '';
+  }
+
   task.ownerPid = undefined;
   task.pid = undefined;
   persistTaskSafe();
   store.pruneTasks(undefined, endTs);
   const hintMinSecRaw = Number(process.env.RUN_BOARD_HINT_SEC ?? 30);
   const hintMinSec = Number.isFinite(hintMinSecRaw) && hintMinSecRaw >= 0 ? hintMinSecRaw : 30;
+  const silentGapMinSecRaw = Number(process.env.RUN_BOARD_SILENT_GAP_SEC ?? 120);
+  const silentGapMinSec =
+    Number.isFinite(silentGapMinSecRaw) && silentGapMinSecRaw >= 0 ? silentGapMinSecRaw : 120;
   if (task.stagePlan !== 'declared' && !sawProgressEvent && task.elapsed >= hintMinSec) {
     process.stderr.write(
       `[run-board] Hint: ran ${task.elapsed}s in observed mode with 0 progress events; prefer \`rb.cjs run --title "..." --stages "S1,S2,..." -- <cmd>\` or print \`@@RB stage 1/N Name 50%\` for live progress.\n`,
+    );
+  } else if (maxSilentGapSec >= silentGapMinSec && task.stages.length > 0) {
+    process.stderr.write(
+      `[run-board] Hint: stage "${maxSilentStageName || 'active'}" had a ${Math.round(maxSilentGapSec)}s silent gap; emit a lightweight log per epoch/step and register --watch-log "<regex>" for live progress & ETA.\n`,
     );
   }
   return exitCode;
@@ -861,10 +967,15 @@ async function runColabUsageProbe(
 }
 
 async function main(): Promise<number> {
-  const { subcmd, flags, rest } = parseArgs(process.argv.slice(2));
+  const { subcmd, flags, multiFlags, rest } = parseArgs(process.argv.slice(2));
   const pluginRoot = resolvePluginRoot(__dirname);
   const dataDir = resolveDataDir(flags['data-dir'], pluginRoot);
   const store = new RunBoardStore(dataDir);
+  const watchRules = parseWatchLogFlags(
+    multiFlags['watch-log'] || [],
+    flags['watch-unit'],
+    flags['watch-target'],
+  );
 
   if (subcmd === 'exec') {
     const specPath = flags.spec;
@@ -922,6 +1033,7 @@ async function main(): Promise<number> {
       session: flags.session || process.cwd(),
       command: '',
       stagePlan: declaredStages ? 'declared' : 'observed',
+      watchRules: watchRules.length ? watchRules : undefined,
       stages,
       kpis: [],
       highlights: [],
@@ -951,6 +1063,7 @@ async function main(): Promise<number> {
       title: flags.title,
       stageHint: flags.stage,
       declaredStages,
+      watchRules: watchRules.length ? watchRules : undefined,
       announceTaskId: !flags.id,
     });
   }

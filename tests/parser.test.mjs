@@ -545,3 +545,76 @@ test('parses scp progress and completion lines', () => {
   assert.equal(task.progress, 1);
   assert.equal(task.resources.done, task.resources.total);
 });
+
+test('supports @@RB watch / compact @@RB watch regex registration, sub routing, and progressUpdatedAt', () => {
+  const parser = new LineTelemetryParser();
+  const task = makeTask({ stages: [], progress: null });
+
+  parser.parseLine(task, '@@RB stages Stage A, Stage B', 1000);
+  parser.parseLine(task, '@@RB stage 1/2 Stage A 50%', 2000);
+  assert.equal(task.stages[0].progress, 0.5);
+  assert.equal(task.stages[0].progressUpdatedAt, 2000);
+  assert.equal(task.progressUpdatedAt, 2000);
+
+  // Register compact watch regex with colons and non-capturing group; routes into stage.sub on rbManaged stage
+  parser.parseLine(
+    task,
+    '@@RB watch \\[DA\\](?:\\s+\\w+)?:\\s*block=(\\d+)/(\\d+)(?:\\s+(?<metric>acc=[0-9.]+%))? unit=Block',
+    2500,
+  );
+  assert.equal(task.watchRules?.length, 1);
+
+  parser.parseLine(task, '[DA] fast: block=2/4 acc=81.2%', 4500);
+  assert.equal(task.stages[0].progress, 0.5, 'outer stage progress must remain 0.5');
+  assert.ok(task.stages[0].sub, 'watch match should route into stage.sub');
+  assert.equal(task.stages[0].sub.round?.unit, 'Block');
+  assert.equal(task.stages[0].sub.round?.cur, 2);
+  assert.equal(task.stages[0].sub.round?.total, 4);
+  assert.equal(task.stages[0].sub.progress, 0.5);
+  assert.equal(task.stages[0].sub.progressUpdatedAt, 4500);
+  assert.equal(task.stages[0].metric, 'acc=81.2%');
+  assert.equal(task.progressUpdatedAt, 4500);
+
+  // Register JSON percentage-only watch rule targeting stage directly on another task
+  const pctTask = makeTask({
+    stages: [{ name: 'Transfer', status: 'running', progress: 0, startedAt: 1000 }],
+    stagePlan: 'declared',
+    progress: 0,
+    startedAt: 1000,
+  });
+  parser.parseLine(
+    pctTask,
+    '@@RB {"watch":{"regex":"copied:\\\\s*(\\\\d+(?:\\\\.\\\\d+)?)%","unit":"Copy","target":"sub","mode":"pct"}}',
+    2000,
+  );
+  parser.parseLine(pctTask, 'copied: 40.0%', 6000);
+  assert.ok(pctTask.stages[0].sub);
+  assert.equal(pctTask.stages[0].sub.label, 'Copy');
+  assert.equal(pctTask.stages[0].sub.round, undefined, 'pct-only rule should not fabricate cur/total round');
+  assert.equal(pctTask.stages[0].sub.progress, 0.4);
+  assert.equal(pctTask.stages[0].sub.progressUpdatedAt, 6000);
+
+  parser.parseLine(pctTask, 'copied: 60.0%', 8000);
+  assert.equal(pctTask.stages[0].sub.progress, 0.6);
+  assert.equal(pctTask.stages[0].sub.progressUpdatedAt, 8000);
+  assert.ok((pctTask.stages[0].sub.eta ?? 0) > 0);
+});
+
+test('strips ANSI color and OSC escape codes before watch/semantic matching and log storage', () => {
+  const parser = new LineTelemetryParser();
+  const task = makeTask({ stages: [], progress: null });
+
+  parser.parseLine(task, '@@RB watch \\[DA\\] block=(\\d+)/(\\d+) unit=Block', 1000);
+  parser.parseLine(task, '\x1b[32m[DA] block=3/6\x1b[0m', 2000);
+  assert.equal(task.stages[0].round?.unit, 'Block');
+  assert.equal(task.stages[0].round?.cur, 3);
+  assert.equal(task.stages[0].round?.total, 6);
+  assert.equal(task.logs[0].text, '[DA] block=3/6');
+  assert.equal(task.logs[0].text.includes('\x1b'), false);
+
+  const semTask = makeTask({ stages: [], progress: null });
+  parser.parseLine(semTask, '\x1b[1;36mEpoch 2/5\x1b[0m loss=0.250');
+  assert.equal(semTask.stages[0].round?.cur, 2);
+  assert.equal(semTask.stages[0].round?.total, 5);
+  assert.equal(semTask.logs[0].text, 'Epoch 2/5 loss=0.250');
+});

@@ -5,6 +5,13 @@ export type HighlightTag = 'BEST' | 'DONE' | 'EVAL' | 'INFO' | 'WARN' | 'ERROR';
 export type LogLevel = 'dim' | 'info' | 'ok' | 'warn' | 'error';
 export type Tone = 'info' | 'success' | 'warning' | 'danger' | 'neutral';
 
+export interface LogWatchRule {
+  regex: string;
+  unit?: string;
+  target?: 'auto' | 'sub' | 'stage';
+  mode?: 'auto' | 'ratio' | 'pct';
+}
+
 export interface StageRound {
   cur: number;
   total: number;
@@ -17,6 +24,7 @@ export interface StageSubProgress {
   progress?: number | null;
   eta?: number;
   startedAt?: number;
+  progressUpdatedAt?: number;
 }
 
 export interface StageChild {
@@ -44,6 +52,7 @@ export interface TaskStage {
   childMode?: 'rounds' | 'list';
   children?: StageChild[];
   startedAt?: number;
+  progressUpdatedAt?: number;
 }
 
 export interface GpuResources {
@@ -145,12 +154,14 @@ export interface TaskRecord {
   elapsed: number;
   eta: number;
   progress: number | null;
+  progressUpdatedAt?: number;
   session: string;
   command: string;
   pid?: number;
   ownerPid?: number;
   groupKey?: string;
   stagePlan?: 'declared' | 'observed';
+  watchRules?: LogWatchRule[];
   resources?: TaskResources | null;
   stages: TaskStage[];
   kpis: TaskKpi[];

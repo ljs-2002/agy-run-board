@@ -6,6 +6,7 @@ import {
   LOG_CAP,
   LOG_MAX_BYTES,
   LogLevel,
+  LogWatchRule,
   MetaSeg,
   StageChild,
   StageRound,
@@ -32,8 +33,15 @@ const VALID_SOURCES = new Set<TaskSource>(['colab', 'transfer', 'ssh', 'build', 
 const VALID_STATUSES = new Set<TaskStatus>(['running', 'reconnecting', 'done', 'failed', 'queued']);
 const VALID_STAGE_STATUSES = new Set<StageStatus>(['done', 'running', 'pending', 'failed', 'skipped']);
 
+const ANSI_CSI_RE = /\x1b\[[0-9;?]*[ -/]*[@-~]/g;
+const ANSI_OSC_RE = /\x1b\][^\x07\x1b]*(?:\x07|\x1b\\)/g;
+
+export function stripAnsi(s: string): string {
+  return s.includes('\x1b') ? s.replace(ANSI_OSC_RE, '').replace(ANSI_CSI_RE, '') : s;
+}
+
 export function pushLogLine(task: TaskRecord, level: LogLevel, text: string, ts = Date.now()): void {
-  const clean = text.replace(/\r$/, '');
+  const clean = stripAnsi(text).replace(/\r$/, '');
   if (!clean && task.logs.length > 0 && task.logs[task.logs.length - 1].text === '') return;
   task.logs.push({ ts, level, text: clean });
   if (task.logs.length > LOG_CAP) {
@@ -228,9 +236,36 @@ function activeStage(task: TaskRecord): TaskStage | undefined {
   return task.stages.find((s) => s.status === 'running') || task.stages[task.stages.length - 1];
 }
 
-export function recalcTaskProgress(task: TaskRecord): void {
+export function registerWatchRules(task: TaskRecord, rules: LogWatchRule[]): number {
+  if (!rules.length) return 0;
+  if (!Array.isArray(task.watchRules)) task.watchRules = [];
+  let added = 0;
+  for (const r of rules) {
+    if (!r || typeof r.regex !== 'string') continue;
+    const regex = r.regex.trim();
+    if (!regex || regex.length > 256) continue;
+    try {
+      new RegExp(regex, 'i');
+    } catch {
+      continue;
+    }
+    if (task.watchRules.some((x) => x.regex === regex)) continue;
+    if (task.watchRules.length >= 16) break;
+    const clean: LogWatchRule = { regex };
+    if (r.unit && typeof r.unit === 'string' && r.unit.trim()) clean.unit = r.unit.trim();
+    if (r.target === 'auto' || r.target === 'sub' || r.target === 'stage') clean.target = r.target;
+    if (r.mode === 'auto' || r.mode === 'ratio' || r.mode === 'pct') clean.mode = r.mode;
+    task.watchRules.push(clean);
+    added++;
+  }
+  return added;
+}
+
+export function recalcTaskProgress(task: TaskRecord, now?: number): void {
+  const prev = task.progress;
   if (task.status === 'done') {
     task.progress = 1;
+    if (now !== undefined && prev !== task.progress) task.progressUpdatedAt = now;
     return;
   }
   if (!task.stages.length) return;
@@ -243,6 +278,7 @@ export function recalcTaskProgress(task: TaskRecord): void {
       else if (s.status === 'running') sum += s.progress != null ? s.progress : 0.1;
     }
     task.progress = Math.round(Math.min(0.99, sum / n) * 1000) / 1000;
+    if (now !== undefined && prev !== task.progress) task.progressUpdatedAt = now;
     return;
   }
 
@@ -252,6 +288,9 @@ export function recalcTaskProgress(task: TaskRecord): void {
     task.progress = Math.round(Math.min(0.99, cur.progress) * 1000) / 1000;
   } else {
     task.progress = null;
+  }
+  if (now !== undefined && prev !== task.progress && task.progress != null) {
+    task.progressUpdatedAt = now;
   }
 }
 
@@ -349,6 +388,14 @@ export function applyRbPayload(
   }
   if (rawObj.progress !== undefined) {
     task.progress = normalizeProgress(rawObj.progress);
+    if (task.progress != null) task.progressUpdatedAt = now;
+  }
+  if (rawObj.watch !== undefined) {
+    const rawList = Array.isArray(rawObj.watch) ? rawObj.watch : [rawObj.watch];
+    const valid = rawList.filter(
+      (x): x is LogWatchRule => Boolean(x && typeof x === 'object' && typeof (x as LogWatchRule).regex === 'string'),
+    );
+    registerWatchRules(task, valid);
   }
   if (typeof rawObj.eta === 'number' && Number.isFinite(rawObj.eta)) {
     task.eta = Math.max(0, Math.round(rawObj.eta));
@@ -370,7 +417,7 @@ export function applyRbPayload(
     task.stages = rawObj.stages
       .filter((x): x is Record<string, unknown> => Boolean(x && typeof x === 'object'))
       .map((s) => normalizeStageInput(s, now));
-    if (rawObj.progress === undefined) recalcTaskProgress(task);
+    if (rawObj.progress === undefined) recalcTaskProgress(task, now);
   }
 
   if (rawObj.stage && typeof rawObj.stage === 'object') {
@@ -409,7 +456,7 @@ export function applyRbPayload(
     }
     if (target) {
       mergeStagePatch(target, stIn, now);
-      if (rawObj.progress === undefined) recalcTaskProgress(task);
+      if (rawObj.progress === undefined) recalcTaskProgress(task, now);
     }
   }
 
@@ -586,6 +633,7 @@ function parseStageSub(raw: unknown, prev: StageSubProgress | null | undefined, 
     progress,
     eta,
     startedAt,
+    progressUpdatedAt: progress != null ? now : prev?.progressUpdatedAt,
   };
 }
 
@@ -613,6 +661,7 @@ function updateStageSub(
     progress,
     eta,
     startedAt,
+    progressUpdatedAt: progress != null ? now : prev?.progressUpdatedAt,
   };
 }
 
@@ -796,6 +845,34 @@ function parseCompactRbLine(task: TaskRecord, body: string, now: number): ParseR
     return applyRbPayload(task, { highlight: { tag: 'INFO', text: rest } }, now);
   }
 
+  // 7. @@RB watch <regex> [unit=<Unit>] [target=auto|sub|stage] [mode=auto|ratio|pct]
+  const watchMatch = s.match(/^watch\s+(.+)$/i);
+  if (watchMatch) {
+    let rest = watchMatch[1].trim();
+    let unit: string | undefined;
+    let target: LogWatchRule['target'];
+    let mode: LogWatchRule['mode'];
+    while (true) {
+      const optM = rest.match(/\s+(unit|target|mode)=([^\s]+)$/i);
+      if (!optM) break;
+      const k = optM[1].toLowerCase();
+      const v = optM[2];
+      if (k === 'unit') unit = v;
+      else if (k === 'target' && (v === 'auto' || v === 'sub' || v === 'stage')) target = v;
+      else if (k === 'mode' && (v === 'auto' || v === 'ratio' || v === 'pct')) mode = v;
+      rest = rest.slice(0, rest.length - optM[0].length).trim();
+    }
+    if (!rest || rest.length > 256) return null;
+    try {
+      new RegExp(rest, 'i');
+    } catch {
+      return null;
+    }
+    registerWatchRules(task, [{ regex: rest, unit, target, mode }]);
+    task.updatedAt = now;
+    return { changed: true, suppressedLog: true };
+  }
+
   return null;
 }
 
@@ -931,6 +1008,7 @@ function mergeStagePatch(target: TaskStage, patch: Record<string, unknown>, now:
   if (patch.progress !== undefined) {
     target.progress = normalizeProgress(patch.progress);
     target.rbManaged = true;
+    target.progressUpdatedAt = now;
   }
   if (patch.round && typeof patch.round === 'object') {
     const r = patch.round as Record<string, unknown>;
@@ -945,6 +1023,7 @@ function mergeStagePatch(target: TaskStage, patch: Record<string, unknown>, now:
     if (patch.progress === undefined && target.progress == null && target.round.total > 0) {
       target.progress = Math.min(1, target.round.cur / target.round.total);
     }
+    target.progressUpdatedAt = now;
     if (prevCur !== undefined && nextCur !== prevCur && patch.sub === undefined) {
       target.sub = undefined;
     }
@@ -1033,6 +1112,7 @@ function applyTransferTelemetry(
 
   if (st) {
     st.progress = p;
+    st.progressUpdatedAt = now;
     if (etaSec !== undefined) st.eta = etaSec;
     if (opts.speedMBs != null && opts.speedMBs > 0) {
       st.metric = `${opts.speedMBs.toFixed(1)} MB/s`;
@@ -1043,13 +1123,14 @@ function applyTransferTelemetry(
     if (task.source === 'transfer' || task.stages.length === 0) {
       task.progress =
         opts.totalGB && opts.totalGB > 0 && opts.doneGB != null ? clamp01(opts.doneGB / opts.totalGB) : p;
+      task.progressUpdatedAt = now;
       if (etaSec !== undefined) task.eta = etaSec;
     } else {
-      recalcTaskProgress(task);
+      recalcTaskProgress(task, now);
       if (etaSec != null && etaSec > 0) task.eta = etaSec;
     }
   } else {
-    recalcTaskProgress(task);
+    recalcTaskProgress(task, now);
   }
   task.updatedAt = now;
 }
@@ -1058,9 +1139,126 @@ export class LineTelemetryParser {
   private traceBuffer: string[] = [];
   private inTraceback = false;
   private colabUploadCount = 0;
+  private watchCache = new Map<string, RegExp | null>();
+
+  private getCompiledWatchRegex(pattern: string): RegExp | null {
+    if (this.watchCache.has(pattern)) {
+      return this.watchCache.get(pattern) ?? null;
+    }
+    let compiled: RegExp | null = null;
+    try {
+      compiled = new RegExp(pattern, 'i');
+    } catch {
+      compiled = null;
+    }
+    this.watchCache.set(pattern, compiled);
+    return compiled;
+  }
+
+  private matchWatchRules(task: TaskRecord, trimmed: string, now: number): boolean {
+    const rules = task.watchRules;
+    if (!rules || !rules.length) return false;
+
+    for (const rule of rules) {
+      const re = this.getCompiledWatchRegex(rule.regex);
+      if (!re) continue;
+      const m = re.exec(trimmed);
+      if (!m) continue;
+
+      const mode = rule.mode || 'auto';
+      let roundObj: StageRound | undefined;
+      let progress: number | null = null;
+      const unit = rule.unit || 'Step';
+
+      const g = m.groups;
+      const rawCur = g?.cur ?? (mode !== 'pct' && m[2] !== undefined ? m[1] : undefined);
+      const rawTotal = g?.total ?? (mode !== 'pct' && m[2] !== undefined ? m[2] : undefined);
+      if (rawCur !== undefined && rawTotal !== undefined) {
+        const cur = Number(rawCur);
+        const total = Number(rawTotal);
+        if (Number.isFinite(cur) && Number.isFinite(total) && total > 0 && cur >= 0 && cur <= total) {
+          roundObj = { cur, total, unit };
+          progress = clamp01(cur / total);
+        }
+      }
+
+      if (progress === null && mode !== 'ratio') {
+        const rawPct = g?.pct ?? (m[2] === undefined ? m[1] : undefined);
+        if (rawPct !== undefined) {
+          const pct = Number(rawPct);
+          if (Number.isFinite(pct) && pct >= 0 && pct <= 100) {
+            progress = clamp01(pct / 100);
+          }
+        }
+      }
+
+      if (progress === null) continue;
+
+      if (task.stages.length === 0) {
+        ensureObservedExecStage(task, now);
+      }
+      const st = activeStage(task);
+      const target = rule.target || 'auto';
+      const useSub =
+        Boolean(st) &&
+        (target === 'sub' ||
+          (target === 'auto' &&
+            Boolean(st?.rbManaged || (st?.round && st.round.unit.toLowerCase() !== unit.toLowerCase()))));
+
+      if (useSub && st) {
+        if (roundObj) {
+          updateStageSub(st, roundObj, progress, undefined, now);
+        } else {
+          const prev = st.sub;
+          const samePct = Boolean(
+            prev && !prev.round && prev.label === unit && progress >= (prev.progress ?? 0),
+          );
+          const startedAt = samePct && prev?.startedAt ? prev.startedAt : now;
+          const eta = progress >= 1 ? 0 : estimateEtaSec(progress, startedAt, now, 1);
+          st.sub = {
+            label: unit,
+            progress,
+            eta,
+            startedAt,
+            progressUpdatedAt: now,
+          };
+        }
+        st.progressUpdatedAt = now;
+        if (g?.metric) st.metric = g.metric.trim();
+        if (task.progress == null) {
+          recalcTaskProgress(task, now);
+        } else {
+          task.progressUpdatedAt = now;
+        }
+      } else if (st) {
+        if (roundObj) st.round = roundObj;
+        st.progress = progress;
+        st.progressUpdatedAt = now;
+        if (g?.metric) st.metric = g.metric.trim();
+        st.eta = progress >= 1 ? 0 : estimateEtaSec(progress, st.startedAt, now, 1);
+        recalcTaskProgress(task, now);
+        if (task.stagePlan !== 'declared' || task.stages.length <= 1) {
+          if (st.eta !== undefined) task.eta = st.eta;
+        } else {
+          const overallEta = estimateEtaSec(task.progress, task.startedAt || task.createdAt, now, 2);
+          if (overallEta !== undefined) task.eta = overallEta;
+        }
+      } else {
+        task.progress = progress;
+        task.progressUpdatedAt = now;
+        const est = progress >= 1 ? 0 : estimateEtaSec(progress, task.startedAt || task.createdAt, now, 1);
+        if (est !== undefined) task.eta = est;
+      }
+
+      task.updatedAt = now;
+      return true;
+    }
+
+    return false;
+  }
 
   parseLine(task: TaskRecord, rawLine: string, now = Date.now()): ParseResult {
-    const line = rawLine.replace(/\r$/, '').trimEnd();
+    const line = stripAnsi(rawLine).replace(/\r$/, '').trimEnd();
     if (!line.trim()) return { changed: false };
     const trimmed = line.trim();
 
@@ -1365,6 +1563,10 @@ export class LineTelemetryParser {
       pushHighlight(task, 'INFO', '正在释放 Colab Runtime 停止计费', now);
     }
 
+    if (this.matchWatchRules(task, trimmed, now)) {
+      return { changed: true };
+    }
+
     // 7. Generic semantic iteration progress: e.g. "Epoch 6/10", "Trial 3/8", "Model 2/6", "Fold 1/5"
     const iterParsed = matchSemanticIter(trimmed);
     if (iterParsed) {
@@ -1376,13 +1578,16 @@ export class LineTelemetryParser {
         if (st.round && st.round.unit.toLowerCase() !== unit.toLowerCase()) {
           // Nested inner loop (e.g., Epoch inside Trial): route to st.sub without clobbering outer Trial progress/ETA
           updateStageSub(st, roundObj, clamp01(cur / total), undefined, now);
+          st.progressUpdatedAt = now;
+          task.progressUpdatedAt = now;
         } else if (!st.rbManaged) {
           st.round = roundObj;
           st.progress = clamp01(cur / total);
+          st.progressUpdatedAt = now;
           if (total <= 30 && (unit === 'Epoch' || unit === 'Round')) {
             buildRoundChildren(st);
           }
-          recalcTaskProgress(task);
+          recalcTaskProgress(task, now);
           if (st.startedAt && cur > 0 && cur < total) {
             const elapsedS = (now - st.startedAt) / 1000;
             if (elapsedS >= 1) {
@@ -1410,8 +1615,11 @@ export class LineTelemetryParser {
         const stepRound: StageRound = { cur: Number(tqdmMatch[2]), total: Number(tqdmMatch[3]), unit: 'Step' };
         if (st.round && st.round.unit !== 'Step') {
           updateStageSub(st, stepRound, p, etaSec, now);
+          st.progressUpdatedAt = now;
+          task.progressUpdatedAt = now;
         } else if (!st.rbManaged) {
           st.progress = p;
+          st.progressUpdatedAt = now;
           st.eta = etaSec;
           if (!st.round) {
             st.round = stepRound;
@@ -1419,11 +1627,12 @@ export class LineTelemetryParser {
             st.round.cur = stepRound.cur;
             st.round.total = stepRound.total;
           }
-          recalcTaskProgress(task);
+          recalcTaskProgress(task, now);
         }
       }
       if (task.stages.length <= 1 && !task.stages[0]?.rbManaged) {
         task.progress = p;
+        task.progressUpdatedAt = now;
         task.eta = etaSec;
       }
     }

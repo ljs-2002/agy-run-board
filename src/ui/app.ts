@@ -276,16 +276,29 @@ function cardStageText(t: TaskRecord): string {
   return `${prefix}${st.short || st.name}${st.round ? ' · ' + roundText(st) : ''}${inner}`;
 }
 
+function liveEta(
+  eta: number | undefined,
+  progressUpdatedAt: number | undefined,
+  active: boolean,
+): { eta: number; stale: boolean } {
+  if (!active || !eta || eta <= 0) return { eta: 0, stale: false };
+  if (!progressUpdatedAt) return { eta, stale: false };
+  const silentSec = Math.max(0, (Date.now() - progressUpdatedAt) / 1000);
+  if (silentSec > Math.max(90, eta * 1.5)) return { eta: 0, stale: true };
+  return { eta, stale: false };
+}
+
 function cardNumText(t: TaskRecord): string {
   if (t.status === 'queued') return `<b>—</b> · ${fmtAgo(t.updatedAt)}`;
   if (t.status === 'done') return `<b>${fmtDur(t.elapsed)}</b> · ${fmtAgo(t.updatedAt)}`;
   if (t.status === 'failed') return `<b>${t.progress == null ? '—' : pct(t.progress)}</b> · ${fmtAgo(t.updatedAt)}`;
   const approx = t.status === 'reconnecting' ? '~' : '';
+  const { eta: showEta } = liveEta(t.eta, t.progressUpdatedAt, true);
   if (t.progress == null) {
     const elStr = fmtDur(displayElapsed(t));
-    return t.eta > 0 ? `<b>${elStr}</b> · ETA ${approx}${fmtEta(t.eta)}` : `<b>${elStr}</b>`;
+    return showEta > 0 ? `<b>${elStr}</b> · ETA ${approx}${fmtEta(showEta)}` : `<b>${elStr}</b>`;
   }
-  const etaStr = t.eta > 0 ? `ETA ${approx}${fmtEta(t.eta)}` : fmtDur(displayElapsed(t));
+  const etaStr = showEta > 0 ? `ETA ${approx}${fmtEta(showEta)}` : fmtDur(displayElapsed(t));
   return `<b>${pct(t.progress)}</b> · ${etaStr}`;
 }
 
@@ -392,9 +405,19 @@ function renderList(): string {
 
 function renderDetailHead(t: TaskRecord): string {
   const narrow = state.layout === 'narrow';
+  const { eta: showEta, stale: etaStale } = liveEta(t.eta, t.progressUpdatedAt, isActive(t));
+  const etaVal = isActive(t)
+    ? etaStale
+      ? '等待更新'
+      : showEta > 0
+        ? (t.status === 'reconnecting' ? '~' : '') + fmtEta(showEta)
+        : '—'
+    : t.status === 'queued'
+      ? '等待中'
+      : '—';
   const metaCells = [
     ['总耗时', fmtDur(displayElapsed(t))],
-    ['预计剩余 ETA', isActive(t) ? (t.status === 'reconnecting' ? '~' : '') + (t.eta > 0 ? fmtEta(t.eta) : '—') : t.status === 'queued' ? '等待中' : '—'],
+    ['预计剩余 ETA', etaVal],
     ['创建时间', fmtDateTime(t.createdAt)],
     ['最近更新', fmtAgo(t.updatedAt)],
   ];
@@ -559,7 +582,8 @@ function stageMeta(st: TaskStage): string[] {
   if (st.status === 'running') {
     if (st.round) p.push(roundText(st));
     if (st.progress != null) p.push(pct(st.progress));
-    if (st.eta && st.eta > 0) p.push('ETA ' + fmtEta(st.eta));
+    const { eta: stEta } = liveEta(st.eta, st.progressUpdatedAt, true);
+    if (stEta > 0) p.push('ETA ' + fmtEta(stEta));
   } else if (st.status === 'done') {
     if (st.round) p.push(isIterUnit(st.round.unit) ? `${st.round.total}/${st.round.total} ${st.round.unit}` : `${st.round.total.toLocaleString()} ${st.round.unit}`);
     if (st.metric) p.push(st.metric);
@@ -619,9 +643,11 @@ function renderStages(t: TaskRecord): string {
               const box = st.sub;
               const boxLabel = box ? box.label || (box.round ? fmtRound(box.round) : '当前子轮次') : st.round ? roundText(st) : '进行中';
               const boxProg = box ? box.progress : st.progress;
-              const boxEta = box ? box.eta : st.eta;
+              const boxEtaRaw = box ? box.eta : st.eta;
+              const boxUpdatedAt = box ? box.progressUpdatedAt : st.progressUpdatedAt;
+              const { eta: boxEta, stale: boxStale } = liveEta(boxEtaRaw, boxUpdatedAt, true);
               return `<div class="stg-run">
-        <div class="stg-run-h mono"><span><b>${esc(boxLabel)}</b></span><span>${boxProg != null ? pct(boxProg) : '—'}${boxEta && boxEta > 0 ? ' · ETA ' + fmtEta(boxEta) : ''}</span></div>
+        <div class="stg-run-h mono"><span><b>${esc(boxLabel)}</b></span><span>${boxProg != null ? pct(boxProg) : '—'}${boxStale ? ' · 等待更新' : boxEta > 0 ? ' · ETA ' + fmtEta(boxEta) : ''}</span></div>
         ${bar(boxProg, 'info')}
         ${st.metric ? `<div class="stg-run-m mono">最新 · ${esc(st.metric)}</div>` : ''}
       </div>`;

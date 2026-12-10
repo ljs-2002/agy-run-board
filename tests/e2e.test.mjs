@@ -712,3 +712,131 @@ test('rb.cjs injects PYTHONUNBUFFERED/RUN_BOARD env vars and emits 1-line hint o
     fs.rmSync(dir, { recursive: true, force: true });
   }
 });
+
+test('rb.cjs supports --watch-log/--watch-unit across run and init and emits silent-gap hint when triggered', () => {
+  const dir = makeTempDir('rb-watch-e2e-');
+  const rbPath = path.join(REPO_ROOT, 'dist', 'rb.cjs');
+  const store = new RunBoardStore(dir);
+  try {
+    // 1. Direct run with --watch-log + --watch-unit + --stages
+    const rDirect = spawnSync(
+      'node',
+      [
+        rbPath,
+        'run',
+        '--title',
+        'Watch Log Direct',
+        '--source',
+        'script',
+        '--stages',
+        'S1,S2',
+        '--watch-log',
+        'block=(\\d+)/(\\d+)',
+        '--watch-unit',
+        'Block',
+        '--watch-target',
+        'sub',
+        '--',
+        'node',
+        '-e',
+        'console.log("@@RB stage 1/2 S1 50%"); console.log("block=3/5");',
+      ],
+      { encoding: 'utf8', env: { ...process.env, RUN_BOARD_DATA_DIR: dir } },
+    );
+    assert.equal(rDirect.status, 0);
+    const directTasks = store.listTasks().filter((t) => t.title === 'Watch Log Direct');
+    assert.equal(directTasks.length, 1);
+    assert.equal(directTasks[0].watchRules?.[0]?.regex, 'block=(\\d+)/(\\d+)');
+    assert.equal(directTasks[0].watchRules?.[0]?.unit, 'Block');
+    assert.ok(directTasks[0].logs.some((l) => l.text.includes('block=3/5')));
+
+    // Check mid-run capture of stage.sub by verifying an incomplete stage before exit
+    const rPartial = spawnSync(
+      'node',
+      [
+        rbPath,
+        'run',
+        '--title',
+        'Watch Sub Live',
+        '--source',
+        'script',
+        '--stages',
+        'StageA,StageB',
+        '--stage',
+        'StageA',
+        '--watch-log',
+        'block=(\\d+)/(\\d+)::Block::sub',
+        '--',
+        'node',
+        '-e',
+        'console.log("block=3/5"); process.exit(1);',
+      ],
+      { encoding: 'utf8', env: { ...process.env, RUN_BOARD_DATA_DIR: dir } },
+    );
+    assert.equal(rPartial.status, 1);
+    const partialTask = store.listTasks().find((t) => t.title === 'Watch Sub Live');
+    assert.ok(partialTask);
+    assert.equal(partialTask.stages[0].sub?.round?.unit, 'Block');
+    assert.equal(partialTask.stages[0].sub?.round?.cur, 3);
+    assert.equal(partialTask.stages[0].sub?.round?.total, 5);
+    assert.equal(partialTask.stages[0].sub?.progress, 0.6);
+
+    // 2. init --watch-log persists onto subsequent run --id
+    const initRes = spawnSync(
+      'node',
+      [
+        rbPath,
+        'init',
+        '--title',
+        'Init Watch Job',
+        '--source',
+        'script',
+        '--stages',
+        'Step1,Step2',
+        '--watch-log',
+        'iter=(\\d+)/(\\d+)',
+        '--watch-unit',
+        'Iter',
+      ],
+      { encoding: 'utf8', env: { ...process.env, RUN_BOARD_DATA_DIR: dir } },
+    );
+    assert.equal(initRes.status, 0);
+    const taskId = initRes.stdout.trim();
+    const rFollow = spawnSync(
+      'node',
+      [
+        rbPath,
+        'run',
+        '--id',
+        taskId,
+        '--stage',
+        'Step1',
+        '--',
+        'node',
+        '-e',
+        'console.log("iter=4/8"); process.exit(1);',
+      ],
+      { encoding: 'utf8', env: { ...process.env, RUN_BOARD_DATA_DIR: dir } },
+    );
+    assert.equal(rFollow.status, 1);
+    const followTask = store.getTask(taskId);
+    assert.ok(followTask);
+    assert.equal(followTask.stages[0].round?.unit, 'Iter');
+    assert.equal(followTask.stages[0].round?.cur, 4);
+    assert.equal(followTask.stages[0].round?.total, 8);
+
+    // 3. Declared silent-gap hint triggers when RUN_BOARD_SILENT_GAP_SEC=0
+    const rGap = spawnSync(
+      'node',
+      [rbPath, 'run', '--title', 'Gap Check', '--source', 'script', '--stages', 'LongStage', '--', 'node', '-e', 'setTimeout(()=>{}, 30)'],
+      {
+        encoding: 'utf8',
+        env: { ...process.env, RUN_BOARD_DATA_DIR: dir, RUN_BOARD_SILENT_GAP_SEC: '0' },
+      },
+    );
+    assert.equal(rGap.status, 0);
+    assert.ok(rGap.stderr.includes('[run-board] Hint:') && rGap.stderr.includes('--watch-log'));
+  } finally {
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
+});

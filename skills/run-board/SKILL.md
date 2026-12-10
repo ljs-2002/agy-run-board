@@ -33,7 +33,7 @@ Whether launched explicitly via `rb.cjs run` or captured by the hook (`rb.cjs ex
 
 Scripts should detect `RUN_BOARD=1` (or emit unconditionally) and never depend on manual `export` flags.
 
-For all long-running tasks (`>10s` or async), always enable live progress output — pass native progress flags for CLI tools (`rclone`, `rsync --info=progress2`, `curl -#`, `pytest -v`, etc.) and emit lightweight `@@RB` / `tqdm` / iteration progress in scripts and multi-step shell pipelines instead of running silently.
+For all long-running tasks (`>10s` or async), always enable pipe-friendly progress output — keep native progress enabled for CLI tools (`rclone`, `rsync --info=progress2` preferred over `scp`, `curl` default meter without `-s`, `wget` default/`--progress=bar:force`, `git --progress`, `pytest -v`, etc.) and emit lightweight logs or `@@RB` / `tqdm` progress in scripts and multi-step shell pipelines instead of running silently.
 
 ## 1. Plugin-Assigned Task IDs (Zero Collision by Default)
 
@@ -140,6 +140,27 @@ For quick scripts where full JSON payloads are verbose, single-line text syntax 
   - `{"highlight": {"tag": "BEST", "text": "ConvNeXt epoch 5 val_acc=93.6%"}}` (or `::rb-highlight:: ...`)
 - **Resources**:
   - `{"resources": {"kind": "gpu", "model": "NVIDIA A100-SXM4-40GB", "short": "A100 40G", "util": 88, "vramUsed": 26.4, "vramTotal": 40}}` (local `--source script` tasks default to `channel: "local"` → `Local GPU / 本机直连`).
+
+### Declarative Log Regex Registration (`--watch-log` / `@@RB watch`)
+
+When existing code or a CLI tool already emits progress logs in a custom format (or you add a single print once per epoch/block/step without refactoring library signatures), register a regex so `rb.cjs` parses progress and ETA automatically (native `rclone`, `rsync`, `curl`, `wget`, `scp`, and `tqdm` are already built in and do **not** need `--watch-log`):
+
+- Capture either `(cur, total)` (e.g. `(\d+)/(\d+)` or named `(?<cur>\d+)...(?<total>\d+)`) or a single percentage `(pct)` (e.g. `(\d+(?:\.\d+)?)%`), plus optional `(?<metric>...)`.
+- CLI flags (`--watch-log` may be repeated; `::Unit::sub` or JSON overrides are also supported):
+  ```bash
+  # Inner-loop custom log automatically routed into stage.sub alongside outer @@RB stages
+  node ~/.gemini/config/plugins/run-board/dist/rb.cjs run \
+    --title "Periodic DA Eval" --source script --stages "Method 1,Method 2" \
+    --watch-log '\[DA\] block=(\d+)/(\d+)' --watch-unit Block --watch-target sub \
+    -- python3 diag.py
+
+  # Custom CLI tool emitting percentage progress
+  node ~/.gemini/config/plugins/run-board/dist/rb.cjs run \
+    --title "Custom Tool" --source script \
+    --watch-log 'done:\s*(\d+(?:\.\d+)?)%' --watch-unit Progress \
+    -- my_cli_tool --verbose
+  ```
+- Dynamic in-script registration: print `@@RB watch \[DA\] block=(\d+)/(\d+) unit=Block target=sub` or `@@RB {"watch":{"regex":"...","unit":"Block","target":"sub"}}`.
 
 ## 4. Direct Update (`emit`)
 
