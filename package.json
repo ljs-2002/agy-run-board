@@ -2,7 +2,8 @@
   "name": "run-board",
   "version": "0.1.8",
   "private": true,
-  "description": "Antigravity sidebar & full-page task monitor for colab-runner, rclone transfers, SSH training, builds, and long-running scripts.",
+  "license": "MIT",
+  "description": "Antigravity sidebar & full-page task monitor for GPU training, remote jobs, file transfers, builds, and long-running scripts.",
   "type": "module",
   "scripts": {
     "build": "node scripts/build.mjs && node scripts/sync-plugin.mjs",

@@ -1,11 +1,12 @@
 <div align="center">
   <img src="assets/logo.svg" alt="Run Board logo" width="48" height="48" />
   <h1>Run Board (<code>run-board</code>)</h1>
-  <p>面向 Google Antigravity 的实时后台与远端任务看板插件 — 专为 GPU 训练、<code>colab-runner</code>、<code>rclone</code> 传输、SSH 作业、本地编译与长耗时脚本打造。</p>
+  <p>面向 Google Antigravity 的实时后台与远端任务看板插件 — 专为 GPU 训练、远端任务、大文件传输、编译构建及长耗时脚本打造。</p>
   <p>
     <img alt="Version" src="https://img.shields.io/badge/version-0.1.8-blue" />
     <img alt="Platform" src="https://img.shields.io/badge/Antigravity-Plugin%20%2B%20MCP%20App-6366f1" />
     <img alt="Node" src="https://img.shields.io/badge/node-%3E%3D20-16a34a" />
+    <img alt="License" src="https://img.shields.io/badge/license-MIT-green" />
   </p>
   <p><a href="README.md">English</a> | <strong>简体中文</strong></p>
 </div>
@@ -62,7 +63,7 @@
 
 ### 方式一：通过 Release 压缩包安装（推荐）
 
-1. 从 [Releases](../../releases) 页面下载 `run-board-v0.1.8.zip`。
+1. 从 [Releases](https://github.com/ljs-2002/agy-run-board/releases) 页面下载 `run-board-v0.1.8.zip`。
 2. 将压缩包内的 `run-board/` 文件夹解压到 **Agent 后端实际运行机器** 的 Antigravity 全局插件目录中：
    - **Windows**：`C:\Users\<你的用户名>\.gemini\config\plugins\run-board\`
    - **macOS / Linux**：`~/.gemini/config/plugins/run-board/`
@@ -88,7 +89,7 @@
 ### 方式二：从源码构建并同步到本地插件目录
 
 ```bash
-git clone https://github.com/<your-username>/agy-run-board.git
+git clone https://github.com/ljs-2002/agy-run-board.git
 cd agy-run-board
 npm install
 npm run build   # 打包 dist/* 并自动同步至 ~/.gemini/config/plugins/run-board/
@@ -214,3 +215,9 @@ npm run pack        # 构建、同步并生成 release/run-board-v<version>.zip
 - **审批流零绕过**：`dist/hook.cjs` 始终返回 `decision: "ask"`，绝不自动放行命令审批。
 - **App-Only 数据隔离**：任务删除、置顶、设置修改等接口均使用 `visibility: ["app"]`，仅 `open_run_board` 对模型可见。
 - **零外链前端包**：`dist/ui.html` 全量内联样式与脚本，严格满足 MCP App CSP 规范。
+
+---
+
+## 开源协议
+
+基于 [MIT](LICENSE) 协议开源。© 2026 ljs-2002

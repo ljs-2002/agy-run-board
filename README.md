@@ -1,11 +1,12 @@
 <div align="center">
   <img src="assets/logo.svg" alt="Run Board logo" width="48" height="48" />
   <h1>Run Board (<code>run-board</code>)</h1>
-  <p>Real-time background &amp; remote task monitor for Google Antigravity — built for GPU training, <code>colab-runner</code>, <code>rclone</code> transfers, SSH jobs, builds, and long-running scripts.</p>
+  <p>Real-time background &amp; remote task monitor for Google Antigravity — track GPU training, remote jobs, file transfers, builds, and long-running scripts.</p>
   <p>
     <img alt="Version" src="https://img.shields.io/badge/version-0.1.8-blue" />
     <img alt="Platform" src="https://img.shields.io/badge/Antigravity-Plugin%20%2B%20MCP%20App-6366f1" />
     <img alt="Node" src="https://img.shields.io/badge/node-%3E%3D20-16a34a" />
+    <img alt="License" src="https://img.shields.io/badge/license-MIT-green" />
   </p>
   <p><strong>English</strong> | <a href="README.zh-CN.md">简体中文</a></p>
 </div>
@@ -62,7 +63,7 @@
 
 ### Option 1: From Release Archive (Recommended)
 
-1. Download `run-board-v0.1.8.zip` from [Releases](../../releases).
+1. Download `run-board-v0.1.8.zip` from [Releases](https://github.com/ljs-2002/agy-run-board/releases).
 2. Extract the `run-board/` folder into Antigravity's global plugins directory on the host where the agent backend executes:
    - **Windows**: `C:\Users\<YourName>\.gemini\config\plugins\run-board\`
    - **macOS / Linux**: `~/.gemini/config/plugins/run-board/`
@@ -88,7 +89,7 @@
 ### Option 2: Build & Sync from Source
 
 ```bash
-git clone https://github.com/<your-username>/agy-run-board.git
+git clone https://github.com/ljs-2002/agy-run-board.git
 cd agy-run-board
 npm install
 npm run build   # Bundles dist/* and syncs to ~/.gemini/config/plugins/run-board/
@@ -211,3 +212,9 @@ npm run pack        # Builds, syncs, and creates release/run-board-v<version>.zi
 - **Approval Preserving Hook**: `dist/hook.cjs` always emits `decision: "ask"` and never auto-approves shell commands.
 - **App-Only State Mutations**: All UI state/deletion/settings tools use `visibility: ["app"]`; only `open_run_board` is model-visible.
 - **Zero External Requests UI**: `dist/ui.html` inlines all styles and scripts with zero external CDNs, compliant with strict MCP App CSP.
+
+---
+
+## License
+
+[MIT](LICENSE) © 2026 ljs-2002
