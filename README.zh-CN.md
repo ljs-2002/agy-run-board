@@ -15,6 +15,29 @@
 
 ---
 
+## 界面预览
+
+<p align="center">
+  <img src="assets/screenshot-wide-light.png" alt="Run Board 全屏主从视图（浅色主题）：GPU 训练双层 Trial/Epoch 进度与 KPI" width="100%" />
+</p>
+
+<table>
+  <tr>
+    <td width="38%" align="center">
+      <img src="assets/screenshot-sidebar-light.png" alt="Run Board 侧边栏视图（aux_pane）" width="100%" />
+      <br />
+      <sub><strong>侧边栏视图（<code>aux_pane</code>）</strong> — 多任务卡片与实时进度总览</sub>
+    </td>
+    <td width="62%" align="center">
+      <img src="assets/screenshot-wide-dark.png" alt="Run Board 深色主题：rclone 传输速率曲线与阶段树" width="100%" />
+      <br />
+      <sub><strong>深色主题</strong> — <code>rclone</code> 传输速率曲线、重试告警与阶段进度</sub>
+    </td>
+  </tr>
+</table>
+
+---
+
 ## 核心特性
 
 - **双层零漏捕获架构**：

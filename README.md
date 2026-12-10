@@ -15,6 +15,29 @@
 
 ---
 
+## Screenshots
+
+<p align="center">
+  <img src="assets/screenshot-wide-light.png" alt="Run Board full-page view (light theme): GPU training with dual-level Trial/Epoch progress and KPIs" width="100%" />
+</p>
+
+<table>
+  <tr>
+    <td width="38%" align="center">
+      <img src="assets/screenshot-sidebar-light.png" alt="Run Board compact sidebar view (aux_pane)" width="100%" />
+      <br />
+      <sub><strong>Sidebar Mode (<code>aux_pane</code>)</strong> — multi-task cards with live progress &amp; ETA</sub>
+    </td>
+    <td width="62%" align="center">
+      <img src="assets/screenshot-wide-dark.png" alt="Run Board dark theme: rclone transfer telemetry & sparkline" width="100%" />
+      <br />
+      <sub><strong>Dark Theme</strong> — <code>rclone</code> throughput sparkline, retries, and stage tree</sub>
+    </td>
+  </tr>
+</table>
+
+---
+
 ## Highlights
 
 - **Two-Layer Zero-Gap Capture**:
