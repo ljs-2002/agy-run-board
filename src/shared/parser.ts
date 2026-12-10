@@ -97,7 +97,7 @@ export function inferLogLevel(line: string): LogLevel {
 }
 
 export function parseSizeToGB(numStr: string, unitStr: string): number {
-  const v = parseFloat(numStr);
+  const v = parseFloat(numStr.replace(/,/g, ''));
   if (!Number.isFinite(v)) return 0;
   const u = unitStr.toLowerCase();
   if (u.startsWith('t')) return v * 1024;
@@ -111,9 +111,10 @@ export function parseSpeedToMBs(numStr: string, unitStr: string): number {
   const v = parseFloat(numStr);
   if (!Number.isFinite(v)) return 0;
   const u = unitStr.toLowerCase();
+  if (!u || u.startsWith('b')) return v / (1024 * 1024);
+  if (u.startsWith('t')) return v * 1024 * 1024;
   if (u.startsWith('g')) return v * 1024;
   if (u.startsWith('k')) return v / 1024;
-  if (u.startsWith('b')) return v / (1024 * 1024);
   return v;
 }
 
@@ -977,6 +978,82 @@ function mergeStagePatch(target: TaskStage, patch: Record<string, unknown>, now:
   }
 }
 
+function applyTransferTelemetry(
+  task: TaskRecord,
+  opts: {
+    progress: number;
+    doneGB?: number;
+    totalGB?: number;
+    speedMBs?: number;
+    etaSec?: number;
+  },
+  now: number,
+): void {
+  if (opts.doneGB != null || opts.speedMBs != null) {
+    if (task.source === 'transfer' || !task.resources || task.resources.kind === 'transfer') {
+      const xfer = ensureTransferResource(task);
+      if (opts.doneGB != null) {
+        xfer.done = Math.round(opts.doneGB * 10000) / 10000;
+      }
+      const effectiveTotalGB =
+        opts.totalGB && opts.totalGB > 0
+          ? opts.totalGB
+          : opts.doneGB != null && opts.progress > 0.001
+            ? opts.doneGB / opts.progress
+            : undefined;
+      if (effectiveTotalGB) {
+        xfer.total = Math.round(effectiveTotalGB * 10000) / 10000;
+      }
+      if (opts.speedMBs != null && Number.isFinite(opts.speedMBs)) {
+        xfer.speed = Math.round(opts.speedMBs * 10) / 10;
+        xfer.peak = Math.max(xfer.peak, xfer.speed);
+        xfer.history.push(xfer.speed);
+        if (xfer.history.length > HISTORY_CAP) xfer.history.shift();
+        const sum = xfer.history.reduce((a, b) => a + b, 0);
+        xfer.avg = Math.round((sum / xfer.history.length) * 10) / 10;
+        upsertKpi(task, { key: 'speed', label: '当前速率', value: `${xfer.speed.toFixed(1)} MB/s` });
+        upsertKpi(task, {
+          key: 'avg',
+          label: '平均速率',
+          value: `${xfer.avg.toFixed(1)} MB/s`,
+          delta: `峰值 ${xfer.peak.toFixed(1)}`,
+        });
+      }
+    }
+  }
+
+  const p = clamp01(opts.progress);
+  const st = activeStage(task);
+  const etaSec =
+    opts.etaSec !== undefined
+      ? opts.etaSec
+      : p >= 1
+        ? 0
+        : estimateEtaSec(p, st?.startedAt || task.startedAt || task.createdAt, now, 1);
+
+  if (st) {
+    st.progress = p;
+    if (etaSec !== undefined) st.eta = etaSec;
+    if (opts.speedMBs != null && opts.speedMBs > 0) {
+      st.metric = `${opts.speedMBs.toFixed(1)} MB/s`;
+    }
+  }
+
+  if (task.stagePlan !== 'declared' || task.stages.length <= 1) {
+    if (task.source === 'transfer' || task.stages.length === 0) {
+      task.progress =
+        opts.totalGB && opts.totalGB > 0 && opts.doneGB != null ? clamp01(opts.doneGB / opts.totalGB) : p;
+      if (etaSec !== undefined) task.eta = etaSec;
+    } else {
+      recalcTaskProgress(task);
+      if (etaSec != null && etaSec > 0) task.eta = etaSec;
+    }
+  } else {
+    recalcTaskProgress(task);
+  }
+  task.updatedAt = now;
+}
+
 export class LineTelemetryParser {
   private traceBuffer: string[] = [];
   private inTraceback = false;
@@ -1055,7 +1132,8 @@ export class LineTelemetryParser {
       }
     }
 
-    // 5. rclone Transferred progress line
+    // 5. Native transfer progress parsers (rclone, rsync, curl, wget, scp)
+    // 5a. rclone Transferred progress line
     // Matches both: "Transferred: 8.20 GiB / 12.80 GiB, 64%, 52.4 MiB/s, ETA 1m32s"
     // and "--stats-one-line": "8.200 GiB / 12.800 GiB, 64%, 52.400 MiB/s, ETA 1m32s"
     const rcloneMatch = trimmed.match(
@@ -1067,42 +1145,95 @@ export class LineTelemetryParser {
       const p = clamp01(Number(rcloneMatch[5]) / 100);
       const speedMBs = parseSpeedToMBs(rcloneMatch[6], rcloneMatch[7]);
       const etaSec = rcloneMatch[8] ? parseEtaToSec(rcloneMatch[8]) : 0;
+      applyTransferTelemetry(task, { progress: p, doneGB, totalGB, speedMBs, etaSec }, now);
+      return { changed: true };
+    }
 
-      if (task.source === 'transfer' || !task.resources || task.resources.kind === 'transfer') {
-        const xfer = ensureTransferResource(task);
-        xfer.done = Math.round(doneGB * 10000) / 10000;
-        xfer.total = Math.round(totalGB * 10000) / 10000;
-        xfer.speed = Math.round(speedMBs * 10) / 10;
-        xfer.peak = Math.max(xfer.peak, xfer.speed);
-        xfer.history.push(xfer.speed);
-        if (xfer.history.length > HISTORY_CAP) xfer.history.shift();
-        const sum = xfer.history.reduce((a, b) => a + b, 0);
-        xfer.avg = Math.round((sum / xfer.history.length) * 10) / 10;
-        upsertKpi(task, { key: 'speed', label: '当前速率', value: `${xfer.speed.toFixed(1)} MB/s` });
-        upsertKpi(task, {
-          key: 'avg',
-          label: '平均速率',
-          value: `${xfer.avg.toFixed(1)} MB/s`,
-          delta: `峰值 ${xfer.peak.toFixed(1)}`,
-        });
-      }
+    // 5b. rsync --info=progress2 / --progress
+    // e.g. "1,234,567,890  64%   52.40MB/s    0:01:32" or "820.50M  64%   52.40MB/s    0:01:32 (xfr#1, to-chk=0/1)"
+    const rsyncMatch = trimmed.match(
+      /^([\d,]+(?:\.\d+)?)([KMGT]?i?B?)?\s+(\d{1,3})%\s+(\d+(?:\.\d+)?)\s*([KMGT]?i?B\/s)\s+(\d+:\d{2}:\d{2})(?:\s+\(.*\))?$/i,
+    );
+    if (rsyncMatch) {
+      const doneGB = parseSizeToGB(rsyncMatch[1], rsyncMatch[2] || 'B');
+      const pct = Number(rsyncMatch[3]);
+      const p = clamp01(pct / 100);
+      const speedMBs = parseSpeedToMBs(rsyncMatch[4], rsyncMatch[5]);
+      const etaSec = pct >= 100 ? 0 : parseEtaToSec(rsyncMatch[6]);
+      const totalGB = pct >= 100 ? doneGB : undefined;
+      applyTransferTelemetry(task, { progress: p, doneGB, totalGB, speedMBs, etaSec }, now);
+      return { changed: true };
+    }
 
-      const st = activeStage(task);
-      if (st) {
-        st.progress = p;
-        st.eta = etaSec;
-        st.metric = `${speedMBs.toFixed(1)} MB/s`;
-      }
-      if (task.source === 'transfer' && (task.stagePlan !== 'declared' || task.stages.length <= 1)) {
-        task.progress = totalGB > 0 ? clamp01(doneGB / totalGB) : p;
-        task.eta = etaSec;
-      } else {
-        recalcTaskProgress(task);
-        if (etaSec > 0 && task.stagePlan !== 'declared') {
-          task.eta = etaSec;
-        }
-      }
-      task.updatedAt = now;
+    // 5c. curl tabular progress meter (12 columns) & curl -# bar
+    const curlTableMatch = trimmed.match(
+      /^(\d{1,3})\s+([0-9.]+)([kMGT]?)\s+(\d{1,3})\s+([0-9.]+)([kMGT]?)\s+(\d{1,3})\s+([0-9.]+)([kMGT]?)\s+([0-9.]+)([kMGT]?)\s+([0-9.]+)([kMGT]?)\s+(?:\d+:\d{2}:\d{2}|--:--:--)\s+(?:\d+:\d{2}:\d{2}|--:--:--)\s+(\d+:\d{2}:\d{2}|--:--:--)\s+([0-9.]+)([kMGT]?)$/,
+    );
+    if (curlTableMatch) {
+      const p = clamp01(Number(curlTableMatch[1]) / 100);
+      const totalGB = parseSizeToGB(curlTableMatch[2], curlTableMatch[3]);
+      const isUpload = Number(curlTableMatch[7]) > Number(curlTableMatch[4]);
+      const doneGB = isUpload
+        ? parseSizeToGB(curlTableMatch[8], curlTableMatch[9])
+        : parseSizeToGB(curlTableMatch[5], curlTableMatch[6]);
+      const curSpeed = parseSpeedToMBs(curlTableMatch[15], curlTableMatch[16]);
+      const avgSpeed = isUpload
+        ? parseSpeedToMBs(curlTableMatch[12], curlTableMatch[13])
+        : parseSpeedToMBs(curlTableMatch[10], curlTableMatch[11]);
+      const speedMBs = curSpeed > 0 ? curSpeed : avgSpeed;
+      const etaSec = curlTableMatch[14].includes('-') ? 0 : parseEtaToSec(curlTableMatch[14]);
+      applyTransferTelemetry(task, { progress: p, doneGB, totalGB, speedMBs, etaSec }, now);
+      return { changed: true };
+    }
+
+    const curlBarMatch = trimmed.match(/^#+[\s#O=-]*(\d{1,3}(?:\.\d+)?)%$/);
+    if (curlBarMatch) {
+      applyTransferTelemetry(task, { progress: clamp01(Number(curlBarMatch[1]) / 100) }, now);
+      return { changed: true };
+    }
+
+    // 5d. wget --progress=bar and --progress=dot
+    const wgetBarMatch = trimmed.match(
+      /(\d{1,3})%\[[=>\s-]+\]\s*([\d,]+(?:\.\d+)?)([KMGT]?i?B?)\s+(\d+(?:\.\d+)?)\s*([KMGT]?i?B\/s)(?:\s+(?:eta\s+([0-9hms.\s]+)|in\s+[0-9hms.\s]+))?$/i,
+    );
+    if (wgetBarMatch) {
+      const pct = Number(wgetBarMatch[1]);
+      const p = clamp01(pct / 100);
+      const doneGB = parseSizeToGB(wgetBarMatch[2], wgetBarMatch[3] || 'B');
+      const totalGB = pct >= 100 ? doneGB : undefined;
+      const speedMBs = parseSpeedToMBs(wgetBarMatch[4], wgetBarMatch[5]);
+      const etaSec = pct >= 100 ? 0 : wgetBarMatch[6] ? parseEtaToSec(wgetBarMatch[6]) : undefined;
+      applyTransferTelemetry(task, { progress: p, doneGB, totalGB, speedMBs, etaSec }, now);
+      return { changed: true };
+    }
+
+    const wgetDotMatch = trimmed.match(
+      /^(\d+)([KMGT])\s+(?:\.{1,10}\s*){1,5}\s+(\d{1,3})%\s+(\d+(?:\.\d+)?)([KMGT]?)(?:\s+((?:[0-9.]+[dhms])+)|=(?:[0-9.]+[dhms])+)?$/i,
+    );
+    if (wgetDotMatch) {
+      const pct = Number(wgetDotMatch[3]);
+      const p = clamp01(pct / 100);
+      const doneGB = parseSizeToGB(wgetDotMatch[1], wgetDotMatch[2]);
+      const totalGB = pct >= 100 ? doneGB : undefined;
+      const speedMBs = parseSpeedToMBs(wgetDotMatch[4], wgetDotMatch[5]);
+      const etaSec = pct >= 100 ? 0 : wgetDotMatch[6] ? parseEtaToSec(wgetDotMatch[6]) : undefined;
+      applyTransferTelemetry(task, { progress: p, doneGB, totalGB, speedMBs, etaSec }, now);
+      return { changed: true };
+    }
+
+    // 5e. scp progress line
+    // e.g. "data.tar.gz   64%  820MB  52.4MB/s   01:32 ETA" or "100% 1280MB 55.1MB/s 00:23"
+    const scpMatch = trimmed.match(
+      /\s(\d{1,3})%\s+(\d+(?:\.\d+)?)([KMGT]?i?B)\s+(\d+(?:\.\d+)?)\s*([KMGT]?i?B\/s)\s+(\d+:\d{2}(?::\d{2})?)(?:\s+(ETA))?$/i,
+    );
+    if (scpMatch) {
+      const pct = Number(scpMatch[1]);
+      const p = clamp01(pct / 100);
+      const doneGB = parseSizeToGB(scpMatch[2], scpMatch[3]);
+      const totalGB = pct >= 100 ? doneGB : undefined;
+      const speedMBs = parseSpeedToMBs(scpMatch[4], scpMatch[5]);
+      const etaSec = scpMatch[7] ? parseEtaToSec(scpMatch[6]) : 0;
+      applyTransferTelemetry(task, { progress: p, doneGB, totalGB, speedMBs, etaSec }, now);
       return { changed: true };
     }
 

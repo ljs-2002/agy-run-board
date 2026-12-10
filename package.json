@@ -1,6 +1,6 @@
 {
   "name": "run-board",
-  "version": "0.1.9",
+  "version": "0.1.10",
   "private": true,
   "license": "MIT",
   "description": "Antigravity sidebar & full-page task monitor for GPU training, remote jobs, file transfers, builds, and long-running scripts.",

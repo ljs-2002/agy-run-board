@@ -33,6 +33,8 @@ Whether launched explicitly via `rb.cjs run` or captured by the hook (`rb.cjs ex
 
 Scripts should detect `RUN_BOARD=1` (or emit unconditionally) and never depend on manual `export` flags.
 
+For all long-running tasks (`>10s` or async), always enable live progress output — pass native progress flags for CLI tools (`rclone`, `rsync --info=progress2`, `curl -#`, `pytest -v`, etc.) and emit lightweight `@@RB` / `tqdm` / iteration progress in scripts and multi-step shell pipelines instead of running silently.
+
 ## 1. Plugin-Assigned Task IDs (Zero Collision by Default)
 
 1. **Default & parallel runs — omit `--id`, `--group`, and `--merge-key`**:

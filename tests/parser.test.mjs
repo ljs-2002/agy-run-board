@@ -439,3 +439,109 @@ test('rclone sub-GB MiB lines preserve precision and respect multi-stage declare
   // Multi-stage 3-step declared task must reflect ~ (1 + 0.29) / 3 = 0.43 overall, not clobber to 0.29
   assert.ok(task.progress > 0.42 && task.progress < 0.44, `expected ~0.43 overall, got ${task.progress}`);
 });
+
+test('parses rsync --info=progress2 raw bytes and -h human-readable sizes', () => {
+  const parser = new LineTelemetryParser();
+  const task = makeTask({ source: 'transfer', stages: [] });
+
+  parser.parseLine(task, '    1,073,741,824  50%   52.40MB/s    0:00:20');
+  assert.equal(task.resources?.kind, 'transfer');
+  assert.equal(task.resources.done, 1);
+  assert.equal(task.resources.total, 2);
+  assert.equal(task.resources.speed, 52.4);
+  assert.equal(task.resources.history.length, 1);
+  assert.equal(task.eta, 20);
+  assert.equal(task.progress, 0.5);
+
+  parser.parseLine(task, '        820.50M  64%   48.00MB/s    0:01:12 (xfr#1, to-chk=0/1)');
+  assert.ok(task.resources.done > 0.80 && task.resources.done < 0.81);
+  assert.ok(task.resources.total > 1.25 && task.resources.total < 1.26);
+  assert.equal(task.resources.speed, 48);
+  assert.equal(task.resources.history.length, 2);
+  assert.equal(task.eta, 72);
+  assert.equal(task.progress, 0.64);
+
+  parser.parseLine(task, '       1280.00M 100%   50.00MB/s    0:00:25 (xfr#1, to-chk=0/0)');
+  assert.equal(task.eta, 0);
+  assert.equal(task.progress, 1);
+  assert.equal(task.resources.done, task.resources.total);
+});
+
+test('parses curl tabular meter (download & upload) and curl -# progress bar', () => {
+  const parser = new LineTelemetryParser();
+  const dlTask = makeTask({ source: 'transfer', stages: [] });
+
+  parser.parseLine(
+    dlTask,
+    ' 64 1280M   64  820M    0     0  52.4M      0  0:00:24  0:00:15  0:00:09 55.1M',
+  );
+  assert.equal(dlTask.resources?.kind, 'transfer');
+  assert.ok(dlTask.resources.done > 0.80 && dlTask.resources.done < 0.81);
+  assert.ok(dlTask.resources.total > 1.24 && dlTask.resources.total < 1.26);
+  assert.equal(dlTask.resources.speed, 55.1);
+  assert.equal(dlTask.eta, 9);
+
+  const ulTask = makeTask({ source: 'transfer', stages: [] });
+  parser.parseLine(
+    ulTask,
+    ' 50  1000M    0     0   50  500M      0  25.0M  0:00:40  0:00:20  0:00:20 26.5M',
+  );
+  assert.equal(ulTask.resources?.kind, 'transfer');
+  assert.ok(ulTask.resources.done > 0.48 && ulTask.resources.done < 0.49);
+  assert.equal(ulTask.resources.speed, 26.5);
+  assert.equal(ulTask.eta, 20);
+
+  const barTask = makeTask({ source: 'transfer', stages: [], progress: null, createdAt: 1000 });
+  parser.parseLine(barTask, '########################################                                  55.6%', 11000);
+  assert.equal(barTask.resources, null, 'curl -# has no byte/speed fields and should not fabricate 0 MB/s');
+  assert.ok(barTask.progress > 0.55 && barTask.progress < 0.56);
+  assert.ok(barTask.eta >= 7 && barTask.eta <= 9);
+});
+
+test('parses wget --progress=bar and --progress=dot lines', () => {
+  const parser = new LineTelemetryParser();
+  const barTask = makeTask({ source: 'transfer', stages: [] });
+
+  parser.parseLine(barTask, 'dataset.tar.gz          64%[=============>        ] 820.00M  52.4MB/s    eta 1m 12s');
+  assert.equal(barTask.resources?.kind, 'transfer');
+  assert.ok(barTask.resources.done > 0.80 && barTask.resources.done < 0.81);
+  assert.equal(barTask.resources.speed, 52.4);
+  assert.equal(barTask.eta, 72);
+  assert.equal(barTask.progress, 0.64);
+
+  parser.parseLine(barTask, 'dataset.tar.gz         100%[=====================>] 1.25G  55.0MB/s    in 23.2s');
+  assert.equal(barTask.eta, 0);
+  assert.equal(barTask.progress, 1);
+  assert.equal(barTask.resources.done, 1.25);
+  assert.equal(barTask.resources.total, 1.25);
+
+  const dotTask = makeTask({ source: 'transfer', stages: [] });
+  parser.parseLine(dotTask, '102400K .......... .......... .......... .......... .......... 64% 52.4M 1m12s');
+  assert.equal(dotTask.resources?.kind, 'transfer');
+  assert.ok(dotTask.resources.done > 0.097 && dotTask.resources.done < 0.099);
+  assert.equal(dotTask.resources.speed, 52.4);
+  assert.equal(dotTask.eta, 72);
+  assert.equal(dotTask.progress, 0.64);
+
+  parser.parseLine(dotTask, '163840K .......... .......... ........ 100% 50.0M=3.2s');
+  assert.equal(dotTask.eta, 0);
+  assert.equal(dotTask.progress, 1);
+  assert.equal(dotTask.resources.done, dotTask.resources.total);
+});
+
+test('parses scp progress and completion lines', () => {
+  const parser = new LineTelemetryParser();
+  const task = makeTask({ source: 'transfer', stages: [] });
+
+  parser.parseLine(task, 'checkpoints.tar.gz                            64%  820MB  52.4MB/s   01:32 ETA');
+  assert.equal(task.resources?.kind, 'transfer');
+  assert.ok(task.resources.done > 0.80 && task.resources.done < 0.81);
+  assert.equal(task.resources.speed, 52.4);
+  assert.equal(task.eta, 92);
+  assert.equal(task.progress, 0.64);
+
+  parser.parseLine(task, 'checkpoints.tar.gz                           100% 1280MB  55.1MB/s   00:23');
+  assert.equal(task.eta, 0);
+  assert.equal(task.progress, 1);
+  assert.equal(task.resources.done, task.resources.total);
+});

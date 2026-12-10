@@ -1,7 +1,7 @@
 {
   "name": "run-board",
   "displayName": "Run Board",
-  "version": "0.1.9",
+  "version": "0.1.10",
   "description": "Real-time task monitor in the Antigravity sidebar and full-page view for colab-runner, rclone transfers, SSH training, builds, and long-running scripts.",
   "logo": "assets/logo.svg",
   "suggestedPrompts": [
