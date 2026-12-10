@@ -1,0 +1,8 @@
+node_modules/
+dist/
+release/
+colab-runner/
+design/
+.run-board-test/
+.data-dir
+*.log

@@ -1,0 +1,1331 @@
+import {
+  GpuResources,
+  HIGHLIGHTS_CAP,
+  HISTORY_CAP,
+  HighlightTag,
+  LOG_CAP,
+  LOG_MAX_BYTES,
+  LogLevel,
+  MetaSeg,
+  StageChild,
+  StageRound,
+  StageStatus,
+  StageSubProgress,
+  TaskHighlight,
+  TaskKpi,
+  TaskRecord,
+  TaskSource,
+  TaskStage,
+  TaskStatus,
+  Tone,
+  TransferResources,
+} from './types.js';
+
+export interface ParseResult {
+  changed: boolean;
+  cuUpdate?: { cu: number; cuRate?: number; raw: string };
+  suppressedLog?: boolean;
+}
+
+const VALID_TAGS = new Set<HighlightTag>(['BEST', 'DONE', 'EVAL', 'INFO', 'WARN', 'ERROR']);
+const VALID_SOURCES = new Set<TaskSource>(['colab', 'transfer', 'ssh', 'build', 'script']);
+const VALID_STATUSES = new Set<TaskStatus>(['running', 'reconnecting', 'done', 'failed', 'queued']);
+const VALID_STAGE_STATUSES = new Set<StageStatus>(['done', 'running', 'pending', 'failed', 'skipped']);
+
+export function pushLogLine(task: TaskRecord, level: LogLevel, text: string, ts = Date.now()): void {
+  const clean = text.replace(/\r$/, '');
+  if (!clean && task.logs.length > 0 && task.logs[task.logs.length - 1].text === '') return;
+  task.logs.push({ ts, level, text: clean });
+  if (task.logs.length > LOG_CAP) {
+    task.logs.splice(0, task.logs.length - LOG_CAP);
+  }
+}
+
+export function pushHighlight(
+  task: TaskRecord,
+  tag: HighlightTag,
+  text: string,
+  ts = Date.now(),
+): void {
+  const top = task.highlights[0];
+  if (top && top.tag === tag && top.text === text && Math.abs(ts - top.ts) < 2000) {
+    return;
+  }
+  task.highlights.unshift({ ts, tag, text });
+  if (task.highlights.length > HIGHLIGHTS_CAP) {
+    task.highlights.length = HIGHLIGHTS_CAP;
+  }
+}
+
+export function upsertKpi(task: TaskRecord, kpi: TaskKpi): void {
+  const idx = task.kpis.findIndex((k) => k.key === kpi.key);
+  if (idx >= 0) {
+    task.kpis[idx] = { ...task.kpis[idx], ...kpi };
+  } else {
+    task.kpis.push(kpi);
+  }
+}
+
+export function normalizeProgress(val: unknown): number | null {
+  if (val === null || val === undefined) return null;
+  const n = Number(val);
+  if (!Number.isFinite(n)) return null;
+  const norm = n > 1 ? n / 100 : n;
+  return Math.min(1, Math.max(0, norm));
+}
+
+export function inferLogLevel(line: string): LogLevel {
+  const lower = line.toLowerCase();
+  if (
+    /\b(error|exception|traceback|fatal|failed|critical)\b/.test(lower) ||
+    /\[error\]|\[critical\]|keyerror:|valueerror:|runtimeerror:|cuda error|out of memory/i.test(line)
+  ) {
+    return 'error';
+  }
+  if (/\b(warn|warning|retry|reconnecting)\b/.test(lower) || /\[warn\]|\[recovery\]/i.test(line)) {
+    return 'warn';
+  }
+  if (
+    /^\s*(✓|✔)|\[ok\]|succeeded|completed|new best|uploaded|verified|passed/i.test(line)
+  ) {
+    return 'ok';
+  }
+  if (line.startsWith('$ ') || line.startsWith('> ')) {
+    return 'dim';
+  }
+  return 'info';
+}
+
+export function parseSizeToGB(numStr: string, unitStr: string): number {
+  const v = parseFloat(numStr);
+  if (!Number.isFinite(v)) return 0;
+  const u = unitStr.toLowerCase();
+  if (u.startsWith('t')) return v * 1024;
+  if (u.startsWith('g')) return v;
+  if (u.startsWith('m')) return v / 1024;
+  if (u.startsWith('k')) return v / (1024 * 1024);
+  return v / (1024 * 1024 * 1024);
+}
+
+export function parseSpeedToMBs(numStr: string, unitStr: string): number {
+  const v = parseFloat(numStr);
+  if (!Number.isFinite(v)) return 0;
+  const u = unitStr.toLowerCase();
+  if (u.startsWith('g')) return v * 1024;
+  if (u.startsWith('k')) return v / 1024;
+  if (u.startsWith('b')) return v / (1024 * 1024);
+  return v;
+}
+
+export function parseEtaToSec(raw: string): number {
+  const s = raw.trim().toLowerCase();
+  if (!s || s === '-' || s === '0s') return 0;
+  let total = 0;
+  const h = s.match(/(\d+(?:\.\d+)?)\s*h/);
+  const m = s.match(/(\d+(?:\.\d+)?)\s*m/);
+  const sec = s.match(/(\d+(?:\.\d+)?)\s*s/);
+  if (h) total += parseFloat(h[1]) * 3600;
+  if (m) total += parseFloat(m[1]) * 60;
+  if (sec) total += parseFloat(sec[1]);
+  if (!h && !m && !sec) {
+    const colon = s.match(/^(\d+):(\d{2})(?::(\d{2}))?$/);
+    if (colon) {
+      if (colon[3] !== undefined) {
+        return Number(colon[1]) * 3600 + Number(colon[2]) * 60 + Number(colon[3]);
+      }
+      return Number(colon[1]) * 60 + Number(colon[2]);
+    }
+  }
+  return Math.round(total);
+}
+
+export function buildRoundChildren(stage: TaskStage): void {
+  if (!stage.round || stage.round.total <= 0) return;
+  const total = Math.min(stage.round.total, 100);
+  const cur = Math.min(total, Math.max(0, stage.round.cur));
+  const unit = stage.round.unit || 'Step';
+  if (!Array.isArray(stage.children) || stage.children.length !== total) {
+    const existingMeta = new Map<number, string>();
+    (stage.children || []).forEach((c, idx) => {
+      if (c.meta) existingMeta.set(idx, c.meta);
+    });
+    stage.children = [];
+    for (let i = 1; i <= total; i++) {
+      stage.children.push({
+        label: `${unit} ${i}`,
+        status: 'pending',
+        meta: existingMeta.get(i - 1) || '',
+      });
+    }
+    stage.childMode = 'rounds';
+  }
+  const frac =
+    stage.progress != null
+      ? Math.min(1, Math.max(0, stage.progress * total - Math.max(0, cur - 1)))
+      : null;
+  stage.children.forEach((c, idx) => {
+    if (stage.status === 'done' || idx < cur - 1) {
+      c.status = 'done';
+      c.progress = null;
+    } else if (stage.status === 'running' && idx === cur - 1) {
+      c.status = 'running';
+      c.progress = frac;
+    } else if (stage.status === 'failed' && idx === Math.max(0, cur - 1)) {
+      c.status = 'failed';
+      c.progress = null;
+    } else {
+      c.status = 'pending';
+      c.progress = null;
+    }
+  });
+}
+
+function ensureGpuResource(task: TaskRecord, defaults?: Partial<GpuResources>): GpuResources {
+  if (task.resources && task.resources.kind === 'gpu') {
+    return task.resources;
+  }
+  const defaultChannel: GpuResources['channel'] =
+    task.source === 'colab' ? 'stream' : task.source === 'ssh' ? 'ssh' : 'local';
+  const defaultModel = task.source === 'colab' ? 'Colab Accelerator' : 'GPU';
+  const gpu: GpuResources = {
+    kind: 'gpu',
+    model: defaults?.model || defaultModel,
+    short: defaults?.short || 'GPU',
+    util: defaults?.util ?? 0,
+    vramUsed: defaults?.vramUsed ?? 0,
+    vramTotal: defaults?.vramTotal ?? 16,
+    channel: defaults?.channel || defaultChannel,
+    ...defaults,
+  };
+  task.resources = gpu;
+  return gpu;
+}
+
+function ensureTransferResource(
+  task: TaskRecord,
+  defaults?: Partial<TransferResources>,
+): TransferResources {
+  if (task.resources && task.resources.kind === 'transfer') {
+    return task.resources;
+  }
+  const xfer: TransferResources = {
+    kind: 'transfer',
+    speed: 0,
+    done: 0,
+    total: 0,
+    history: [],
+    peak: 0,
+    avg: 0,
+    retries: 0,
+    ...defaults,
+  };
+  task.resources = xfer;
+  return xfer;
+}
+
+function activeStage(task: TaskRecord): TaskStage | undefined {
+  return task.stages.find((s) => s.status === 'running') || task.stages[task.stages.length - 1];
+}
+
+export function recalcTaskProgress(task: TaskRecord): void {
+  if (task.status === 'done') {
+    task.progress = 1;
+    return;
+  }
+  if (!task.stages.length) return;
+
+  if (task.stagePlan === 'declared') {
+    const n = task.stages.length;
+    let sum = 0;
+    for (const s of task.stages) {
+      if (s.status === 'done' || s.status === 'skipped') sum += 1;
+      else if (s.status === 'running') sum += s.progress != null ? s.progress : 0.1;
+    }
+    task.progress = Math.round(Math.min(0.99, sum / n) * 1000) / 1000;
+    return;
+  }
+
+  // Observed mode: total future stages are unknown, so never fabricate a stage-count percentage.
+  const cur = task.stages.find((s) => s.status === 'running');
+  if (cur && cur.progress != null) {
+    task.progress = Math.round(Math.min(0.99, cur.progress) * 1000) / 1000;
+  } else {
+    task.progress = null;
+  }
+}
+
+export function observeStage(
+  task: TaskRecord,
+  key: string,
+  name: string,
+  short: string,
+  now = Date.now(),
+  opts?: { metric?: string; markDone?: boolean },
+): boolean {
+  if (task.stagePlan === 'declared') return false;
+  task.stagePlan = 'observed';
+
+  const last = task.stages[task.stages.length - 1];
+  if (last && last.kind === key) {
+    if (opts?.markDone) {
+      if (last.startedAt && last.dur == null) {
+        last.dur = Math.max(1, Math.round((now - last.startedAt) / 1000));
+      }
+      last.status = 'done';
+      last.progress = 1;
+      last.eta = 0;
+    } else if (last.status !== 'done') {
+      last.status = 'running';
+      if (last.startedAt == null) last.startedAt = now;
+    }
+    if (opts?.metric) last.metric = opts.metric;
+  } else {
+    for (const s of task.stages) {
+      if (s.status === 'running') {
+        if (s.startedAt && s.dur == null) {
+          s.dur = Math.max(1, Math.round((now - s.startedAt) / 1000));
+        }
+        s.status = 'done';
+        s.progress = 1;
+        s.eta = 0;
+      }
+    }
+    task.stages.push({
+      name,
+      short,
+      kind: key,
+      status: opts?.markDone ? 'done' : 'running',
+      progress: opts?.markDone ? 1 : null,
+      eta: opts?.markDone ? 0 : undefined,
+      dur: opts?.markDone ? 0 : undefined,
+      startedAt: now,
+      metric: opts?.metric,
+    });
+  }
+
+  recalcTaskProgress(task);
+  return true;
+}
+
+const COLAB_SETUP_KINDS = new Set([
+  'colab_session',
+  'colab_upload',
+  'colab_boot',
+  'install_rclone',
+  'pull_data',
+  'extract_code',
+]);
+
+function ensureObservedExecStage(task: TaskRecord, now: number): void {
+  if (task.stagePlan === 'declared') return;
+  const cur = activeStage(task);
+  if (!cur || (cur.kind && COLAB_SETUP_KINDS.has(cur.kind))) {
+    const label = task.source === 'colab' ? '执行实验 / 训练' : '执行任务';
+    const short = task.source === 'colab' ? '执行训练' : '执行中';
+    observeStage(task, 'exec_job', label, short, now);
+  }
+}
+
+export function applyRbPayload(
+  task: TaskRecord,
+  rawObj: Record<string, unknown>,
+  now = Date.now(),
+): ParseResult {
+  if (typeof rawObj.title === 'string' && rawObj.title.trim()) {
+    task.title = rawObj.title.trim();
+  }
+  if (typeof rawObj.source === 'string' && VALID_SOURCES.has(rawObj.source as TaskSource)) {
+    task.source = rawObj.source as TaskSource;
+  }
+  if (typeof rawObj.status === 'string' && VALID_STATUSES.has(rawObj.status as TaskStatus)) {
+    task.status = rawObj.status as TaskStatus;
+  }
+  if (typeof rawObj.session === 'string' && rawObj.session.trim()) {
+    task.session = rawObj.session.trim();
+  }
+  if (typeof rawObj.cardKpi === 'string') {
+    task.cardKpi = rawObj.cardKpi;
+  }
+  if (rawObj.progress !== undefined) {
+    task.progress = normalizeProgress(rawObj.progress);
+  }
+  if (typeof rawObj.eta === 'number' && Number.isFinite(rawObj.eta)) {
+    task.eta = Math.max(0, Math.round(rawObj.eta));
+  }
+  if (typeof rawObj.elapsed === 'number' && Number.isFinite(rawObj.elapsed)) {
+    task.elapsed = Math.max(0, Math.round(rawObj.elapsed));
+  }
+  if (Array.isArray(rawObj.metaLine)) {
+    task.metaLine = rawObj.metaLine
+      .filter((x): x is Record<string, unknown> => Boolean(x && typeof x === 'object'))
+      .map((x) => ({
+        text: String(x.text ?? ''),
+        tone: typeof x.tone === 'string' ? (x.tone as Tone) : undefined,
+      }));
+  }
+
+  if (Array.isArray(rawObj.stages)) {
+    task.stagePlan = 'declared';
+    task.stages = rawObj.stages
+      .filter((x): x is Record<string, unknown> => Boolean(x && typeof x === 'object'))
+      .map((s) => normalizeStageInput(s, now));
+    if (rawObj.progress === undefined) recalcTaskProgress(task);
+  }
+
+  if (rawObj.stage && typeof rawObj.stage === 'object') {
+    const stIn = rawObj.stage as Record<string, unknown>;
+    let target: TaskStage | undefined;
+    if (typeof stIn.index === 'number') {
+      if (Number.isInteger(stIn.index) && stIn.index >= 0 && task.stages[stIn.index]) {
+        target = task.stages[stIn.index];
+      } else if (typeof stIn.name === 'string' && stIn.name.trim()) {
+        target = task.stages.find((s) => s.name === stIn.name || s.short === stIn.name);
+        if (!target) {
+          target = normalizeStageInput(stIn, now);
+          task.stages.push(target);
+        }
+      }
+    } else if (typeof stIn.name === 'string' && stIn.name.trim()) {
+      target = task.stages.find((s) => s.name === stIn.name || s.short === stIn.name);
+      if (!target) {
+        if (stIn.status === 'running' && task.stagePlan !== 'declared') {
+          for (const prev of task.stages) {
+            if (prev.status === 'running') {
+              if (prev.startedAt && prev.dur == null) {
+                prev.dur = Math.max(1, Math.round((now - prev.startedAt) / 1000));
+              }
+              prev.status = 'done';
+              prev.progress = 1;
+              prev.eta = 0;
+            }
+          }
+        }
+        target = normalizeStageInput(stIn, now);
+        task.stages.push(target);
+      }
+    } else {
+      target = activeStage(task);
+    }
+    if (target) {
+      mergeStagePatch(target, stIn, now);
+      if (rawObj.progress === undefined) recalcTaskProgress(task);
+    }
+  }
+
+  if (rawObj.kpi && typeof rawObj.kpi === 'object') {
+    const k = rawObj.kpi as Record<string, unknown>;
+    const key = String(k.key || k.label || 'metric');
+    upsertKpi(task, {
+      key,
+      label: String(k.label || key),
+      short: typeof k.short === 'string' ? k.short : undefined,
+      value: String(k.value ?? ''),
+      delta: typeof k.delta === 'string' ? k.delta : undefined,
+      tone: typeof k.tone === 'string' ? (k.tone as Tone) : undefined,
+    });
+  }
+
+  if (Array.isArray(rawObj.kpis)) {
+    for (const item of rawObj.kpis) {
+      if (item && typeof item === 'object') {
+        const k = item as Record<string, unknown>;
+        const key = String(k.key || k.label || 'metric');
+        upsertKpi(task, {
+          key,
+          label: String(k.label || key),
+          short: typeof k.short === 'string' ? k.short : undefined,
+          value: String(k.value ?? ''),
+          delta: typeof k.delta === 'string' ? k.delta : undefined,
+          tone: typeof k.tone === 'string' ? (k.tone as Tone) : undefined,
+        });
+      }
+    }
+  } else if (rawObj.kpis && typeof rawObj.kpis === 'object') {
+    for (const [k, v] of Object.entries(rawObj.kpis as Record<string, unknown>)) {
+      upsertKpi(task, { key: k, label: k, value: String(v ?? '') });
+    }
+  }
+
+  if (typeof rawObj.highlight === 'string' && rawObj.highlight.trim()) {
+    pushHighlight(task, 'INFO', rawObj.highlight.trim(), now);
+  } else if (rawObj.highlight && typeof rawObj.highlight === 'object') {
+    const h = rawObj.highlight as Record<string, unknown>;
+    const tagRaw = String(h.tag || 'INFO').toUpperCase() as HighlightTag;
+    const tag = VALID_TAGS.has(tagRaw) ? tagRaw : 'INFO';
+    if (typeof h.text === 'string' && h.text.trim()) {
+      pushHighlight(task, tag, h.text.trim(), now);
+    }
+  }
+
+  const resIn = (rawObj.resources || rawObj.resource) as Record<string, unknown> | undefined;
+  if (resIn && typeof resIn === 'object') {
+    if (resIn.kind === 'gpu' || resIn.vramTotal !== undefined || resIn.util !== undefined) {
+      const gpu = ensureGpuResource(task);
+      if (typeof resIn.model === 'string') gpu.model = resIn.model;
+      if (typeof resIn.short === 'string') gpu.short = resIn.short;
+      if (typeof resIn.util === 'number') gpu.util = resIn.util;
+      if (typeof resIn.vramUsed === 'number') gpu.vramUsed = resIn.vramUsed;
+      if (typeof resIn.vramTotal === 'number') gpu.vramTotal = resIn.vramTotal;
+      if (typeof resIn.ramUsed === 'number') gpu.ramUsed = resIn.ramUsed;
+      if (typeof resIn.ramTotal === 'number') gpu.ramTotal = resIn.ramTotal;
+      if (typeof resIn.cu === 'number') gpu.cu = resIn.cu;
+      if (typeof resIn.cuRate === 'number') gpu.cuRate = resIn.cuRate;
+      if (
+        resIn.channel === 'stream' ||
+        resIn.channel === 'drive' ||
+        resIn.channel === 'ssh' ||
+        resIn.channel === 'local'
+      ) {
+        gpu.channel = resIn.channel;
+      }
+      if (typeof resIn.host === 'string') gpu.host = resIn.host;
+      if (typeof resIn.ip === 'string') gpu.ip = resIn.ip;
+      if (typeof resIn.tmux === 'string') gpu.tmux = resIn.tmux;
+      if (typeof resIn.region === 'string') gpu.region = resIn.region;
+    } else if (resIn.kind === 'transfer') {
+      const xfer = ensureTransferResource(task);
+      Object.assign(xfer, resIn);
+    } else if (resIn.kind === 'artifacts' && Array.isArray(resIn.items)) {
+      task.resources = {
+        kind: 'artifacts',
+        summary: String(resIn.summary || `${resIn.items.length} 个产物`),
+        items: resIn.items as never,
+      };
+    }
+  }
+
+  if (rawObj.error && typeof rawObj.error === 'object') {
+    const e = rawObj.error as Record<string, unknown>;
+    task.error = {
+      code: typeof e.code === 'number' ? e.code : 1,
+      stageIdx: typeof e.stageIdx === 'number' ? e.stageIdx : Math.max(0, task.stages.length - 1),
+      short: String(e.short || '任务执行失败'),
+      trace: Array.isArray(e.trace) ? e.trace.map(String) : [],
+      hot: Array.isArray(e.hot) ? e.hot.map(Number) : [],
+      hint: typeof e.hint === 'string' ? e.hint : undefined,
+    };
+  }
+
+  if (task.status === 'running') {
+    task.startedAt = task.startedAt ?? task.createdAt ?? now;
+  }
+
+  if (rawObj.eta === undefined) {
+    if (task.status === 'done' || task.status === 'failed') {
+      task.eta = 0;
+    } else if (task.status === 'running') {
+      const refStart = task.startedAt || task.createdAt || now;
+      const elapsedS = Math.max(task.elapsed || 0, (now - refStart) / 1000);
+      if (task.progress != null && task.progress > 0.005 && task.progress < 1 && elapsedS >= 2) {
+        task.eta = Math.max(1, Math.round((elapsedS * (1 - task.progress)) / task.progress));
+      } else {
+        const curStage = activeStage(task);
+        if (
+          curStage?.eta &&
+          curStage.eta > 0 &&
+          (task.stagePlan !== 'declared' || task.stages.length === 1)
+        ) {
+          task.eta = curStage.eta;
+        }
+      }
+    }
+  }
+
+  task.updatedAt = now;
+  return { changed: true, suppressedLog: true };
+}
+
+function estimateEtaSec(
+  progress: number | null | undefined,
+  startedAt: number | undefined,
+  now: number,
+  minElapsedSec = 2,
+): number | undefined {
+  if (progress == null || !Number.isFinite(progress) || progress <= 0.005 || progress >= 1 || !startedAt) {
+    return undefined;
+  }
+  const elapsedS = (now - startedAt) / 1000;
+  if (elapsedS < minElapsedSec) return undefined;
+  return Math.max(1, Math.round((elapsedS * (1 - progress)) / progress));
+}
+
+function parseStageSub(raw: unknown, prev: StageSubProgress | null | undefined, now: number): StageSubProgress | null {
+  if (raw === null) return null;
+  if (!raw || typeof raw !== 'object') return prev ?? null;
+  const s = raw as Record<string, unknown>;
+  let round: StageRound | undefined;
+  if (s.round && typeof s.round === 'object') {
+    const r = s.round as Record<string, unknown>;
+    round = {
+      cur: Number(r.cur) || 0,
+      total: Math.max(1, Number(r.total) || 1),
+      unit: String(r.unit || 'Epoch'),
+    };
+  }
+  const sameLoop =
+    prev &&
+    round &&
+    prev.round &&
+    prev.round.unit.toLowerCase() === round.unit.toLowerCase() &&
+    round.cur >= prev.round.cur;
+  const startedAt = sameLoop && prev?.startedAt ? prev.startedAt : now;
+  const progress =
+    s.progress !== undefined
+      ? normalizeProgress(s.progress)
+      : round && round.total > 0
+        ? clamp01(round.cur / round.total)
+        : prev?.progress ?? null;
+  let eta = typeof s.eta === 'number' && Number.isFinite(s.eta) ? Math.max(0, Math.round(s.eta)) : undefined;
+  if (eta === undefined) {
+    eta = estimateEtaSec(progress, startedAt, now, 1);
+  }
+  return {
+    label: typeof s.label === 'string' ? s.label : undefined,
+    round,
+    progress,
+    eta,
+    startedAt,
+  };
+}
+
+function updateStageSub(
+  st: TaskStage,
+  round: StageRound,
+  progress: number | null,
+  etaSec: number | undefined,
+  now: number,
+): void {
+  const prev = st.sub;
+  const sameLoop =
+    prev &&
+    prev.round &&
+    prev.round.unit.toLowerCase() === round.unit.toLowerCase() &&
+    round.cur >= prev.round.cur;
+  const startedAt = sameLoop && prev?.startedAt ? prev.startedAt : now;
+  let eta = etaSec;
+  if (eta === undefined) {
+    eta = estimateEtaSec(progress, startedAt, now, 1);
+  }
+  st.sub = {
+    label: prev?.label,
+    round,
+    progress,
+    eta,
+    startedAt,
+  };
+}
+
+const ITER_UNIT_MAP: Record<string, string> = {
+  ep: 'Epoch',
+  epoch: 'Epoch',
+  round: 'Round',
+  step: 'Step',
+  iter: 'Iter',
+  trial: 'Trial',
+  fold: 'Fold',
+  model: 'Model',
+  task: 'Task',
+  case: 'Case',
+  batch: 'Batch',
+  sample: 'Sample',
+};
+
+const SEMANTIC_ITER_RE =
+  /\b(epoch|ep|round|step|iter|trial|fold|model|task|case|batch|sample)\s*[:=#]?\s*(\d+)\s*\/\s*(\d+)/i;
+
+function matchSemanticIter(text: string): { unit: string; cur: number; total: number } | null {
+  const m = text.match(SEMANTIC_ITER_RE);
+  if (!m) return null;
+  const rawUnit = m[1].toLowerCase();
+  const unit = ITER_UNIT_MAP[rawUnit];
+  if (!unit) return null;
+  const cur = Number(m[2]);
+  const total = Number(m[3]);
+  if (!Number.isFinite(cur) || !Number.isFinite(total) || total < 1 || cur < 0 || cur > total) {
+    return null;
+  }
+  return { unit, cur, total };
+}
+
+function parseCompactRbLine(task: TaskRecord, body: string, now: number): ParseResult | null {
+  const s = body.trim();
+  if (!s) return null;
+
+  // 1. @@RB stages A, B, C  |  @@RB plan A, B, C
+  const stagesMatch = s.match(/^(?:stages|plan)\s+(.+)$/i);
+  if (stagesMatch) {
+    const names = stagesMatch[1]
+      .split(/[,，]/)
+      .map((x) => x.trim())
+      .filter(Boolean);
+    if (!names.length) return null;
+    return applyRbPayload(
+      task,
+      { stages: names.map((name) => ({ name, status: 'pending' })) },
+      now,
+    );
+  }
+
+  // 2. @@RB stage <cur>/<total> <name...> [start|running|done|failed|skipped|<pct>%] [metric...]
+  const idxStageMatch = s.match(/^stage\s+(\d+)\s*\/\s*(\d+)\s+(.+)$/i);
+  if (idxStageMatch) {
+    const cur = Number(idxStageMatch[1]);
+    const total = Number(idxStageMatch[2]);
+    if (cur < 1 || cur > total || total > 100) return null;
+
+    task.stagePlan = 'declared';
+    while (task.stages.length < total) {
+      task.stages.push({ name: `Stage ${task.stages.length + 1}`, status: 'pending' });
+    }
+    for (let i = 0; i < cur - 1; i++) {
+      const prev = task.stages[i];
+      if (prev.status === 'running') {
+        if (prev.startedAt && prev.dur == null) {
+          prev.dur = Math.max(1, Math.round((now - prev.startedAt) / 1000));
+        }
+        prev.status = 'done';
+        prev.progress = 1;
+        prev.eta = 0;
+      }
+    }
+
+    const tokens = idxStageMatch[3].trim().split(/\s+/);
+    const parsed = parseCompactStageTokens(tokens, task.stages[cur - 1]?.name || `Stage ${cur}`);
+    return applyRbPayload(
+      task,
+      {
+        stage: {
+          index: cur - 1,
+          name: parsed.name,
+          status: parsed.status,
+          ...(parsed.progress !== undefined ? { progress: parsed.progress } : {}),
+          ...(parsed.metric ? { metric: parsed.metric } : {}),
+        },
+      },
+      now,
+    );
+  }
+
+  // 3. @@RB stage <name...> <start|running|done|failed|skipped|<pct>%> [metric...]
+  const namedStageMatch = s.match(/^stage\s+(.+)$/i);
+  if (namedStageMatch) {
+    const tokens = namedStageMatch[1].trim().split(/\s+/);
+    const parsed = parseCompactStageTokens(tokens, 'Stage');
+    return applyRbPayload(
+      task,
+      {
+        stage: {
+          name: parsed.name,
+          status: parsed.status,
+          ...(parsed.progress !== undefined ? { progress: parsed.progress } : {}),
+          ...(parsed.metric ? { metric: parsed.metric } : {}),
+        },
+      },
+      now,
+    );
+  }
+
+  // 4. @@RB prog <cur>/<total> [metric...]  |  @@RB prog <pct>% [metric...]
+  const progMatch = s.match(/^prog(?:ress)?\s+(\d+)\s*\/\s*(\d+)(?:\s+(.+))?$/i);
+  if (progMatch) {
+    const cur = Number(progMatch[1]);
+    const total = Number(progMatch[2]);
+    if (total < 1 || cur < 0 || cur > total) return null;
+    const progress = clamp01(cur / total);
+    const metric = progMatch[3]?.trim();
+    if (task.stages.length > 0) {
+      return applyRbPayload(
+        task,
+        {
+          stage: {
+            progress,
+            ...(metric ? { metric } : {}),
+          },
+        },
+        now,
+      );
+    }
+    return applyRbPayload(task, { progress }, now);
+  }
+  const progPctMatch = s.match(/^prog(?:ress)?\s+(\d+(?:\.\d+)?)%(?:\s+(.+))?$/i);
+  if (progPctMatch) {
+    const progress = normalizeProgress(Number(progPctMatch[1]));
+    const metric = progPctMatch[2]?.trim();
+    if (task.stages.length > 0) {
+      return applyRbPayload(
+        task,
+        {
+          stage: {
+            progress,
+            ...(metric ? { metric } : {}),
+          },
+        },
+        now,
+      );
+    }
+    return applyRbPayload(task, { progress }, now);
+  }
+
+  // 5. @@RB kpi k1=v1 k2=v2
+  const kpiMatch = s.match(/^kpis?\s+(.+)$/i);
+  if (kpiMatch) {
+    const kpis: Record<string, unknown>[] = [];
+    for (const pair of kpiMatch[1].matchAll(/([A-Za-z_][A-Za-z0-9_.-]*)=([^\s]+)/g)) {
+      kpis.push({ key: pair[1], label: pair[1], value: pair[2] });
+    }
+    if (!kpis.length) return null;
+    return applyRbPayload(task, { kpis }, now);
+  }
+
+  // 6. @@RB hl [TAG] <text>
+  const hlMatch = s.match(/^(?:hl|highlight)\s+(.+)$/i);
+  if (hlMatch) {
+    const rest = hlMatch[1].trim();
+    const firstSpace = rest.indexOf(' ');
+    if (firstSpace > 0) {
+      const maybeTag = rest.slice(0, firstSpace).toUpperCase() as HighlightTag;
+      if (VALID_TAGS.has(maybeTag)) {
+        return applyRbPayload(
+          task,
+          { highlight: { tag: maybeTag, text: rest.slice(firstSpace + 1).trim() } },
+          now,
+        );
+      }
+    }
+    return applyRbPayload(task, { highlight: { tag: 'INFO', text: rest } }, now);
+  }
+
+  return null;
+}
+
+function parseCompactStageTokens(
+  tokens: string[],
+  fallbackName: string,
+): { name: string; status: StageStatus; progress?: number; metric?: string } {
+  const nameTokens: string[] = [];
+  let status: StageStatus = 'running';
+  let progress: number | undefined;
+  const metricTokens: string[] = [];
+  let inTail = false;
+
+  for (const tok of tokens) {
+    const lower = tok.toLowerCase();
+    const pctM = tok.match(/^(\d+(?:\.\d+)?)%$/);
+    const isStatusTok =
+      lower === 'start' ||
+      lower === 'running' ||
+      lower === 'done' ||
+      lower === 'failed' ||
+      lower === 'skipped';
+    const isKv = /^[A-Za-z_][A-Za-z0-9_.-]*=/.test(tok);
+
+    if (!inTail && (isStatusTok || pctM || isKv)) {
+      inTail = true;
+    }
+
+    if (!inTail) {
+      nameTokens.push(tok);
+      continue;
+    }
+
+    if (isStatusTok) {
+      status = lower === 'start' ? 'running' : (lower as StageStatus);
+      if (status === 'done') progress = 1;
+    } else if (pctM && progress === undefined) {
+      const p = normalizeProgress(Number(pctM[1]));
+      if (p !== null) progress = p;
+    } else {
+      metricTokens.push(tok);
+    }
+  }
+
+  return {
+    name: nameTokens.join(' ') || fallbackName,
+    status,
+    progress,
+    metric: metricTokens.length ? metricTokens.join(' ') : undefined,
+  };
+}
+
+function extractMetricSub(st: TaskStage, metric: string | undefined, now: number): void {
+  if (!metric || !st.round) return;
+  const parsed = matchSemanticIter(metric);
+  if (!parsed) return;
+  if (st.round.unit.toLowerCase() === parsed.unit.toLowerCase()) return;
+  updateStageSub(
+    st,
+    { cur: parsed.cur, total: parsed.total, unit: parsed.unit },
+    clamp01(parsed.cur / parsed.total),
+    undefined,
+    now,
+  );
+}
+
+function normalizeStageInput(s: Record<string, unknown>, now: number): TaskStage {
+  const st: TaskStage = {
+    name: String(s.name || s.short || '阶段'),
+    short: typeof s.short === 'string' ? s.short : undefined,
+    status: VALID_STAGE_STATUSES.has(s.status as StageStatus)
+      ? (s.status as StageStatus)
+      : 'pending',
+    kind: typeof s.kind === 'string' ? s.kind : undefined,
+    model: typeof s.model === 'string' ? s.model : undefined,
+    kpi: typeof s.kpi === 'string' ? s.kpi : undefined,
+    dur: typeof s.dur === 'number' ? s.dur : undefined,
+    eta: typeof s.eta === 'number' ? s.eta : undefined,
+    est: typeof s.est === 'number' ? s.est : undefined,
+    progress: s.progress !== undefined ? normalizeProgress(s.progress) : undefined,
+    metric: typeof s.metric === 'string' ? s.metric : undefined,
+    startedAt: s.status === 'running' ? now : undefined,
+  };
+  if (s.round && typeof s.round === 'object') {
+    const r = s.round as Record<string, unknown>;
+    st.round = {
+      cur: Number(r.cur) || 0,
+      total: Math.max(1, Number(r.total) || 1),
+      unit: String(r.unit || 'Epoch'),
+    };
+    st.rbManaged = true;
+  }
+  if (s.progress !== undefined || s.eta !== undefined) {
+    st.rbManaged = true;
+  }
+  if (s.sub !== undefined) {
+    st.sub = parseStageSub(s.sub, null, now);
+    st.rbManaged = true;
+  } else {
+    extractMetricSub(st, st.metric, now);
+  }
+  if (Array.isArray(s.children)) {
+    st.children = s.children as StageChild[];
+  } else if (st.round && st.round.total <= 30 && (st.round.unit === 'Epoch' || st.round.unit === 'Round')) {
+    buildRoundChildren(st);
+  }
+  return st;
+}
+
+function mergeStagePatch(target: TaskStage, patch: Record<string, unknown>, now: number): void {
+  if (typeof patch.name === 'string') target.name = patch.name;
+  if (typeof patch.short === 'string') target.short = patch.short;
+  if (typeof patch.metric === 'string') target.metric = patch.metric;
+  if (typeof patch.dur === 'number') target.dur = patch.dur;
+  if (typeof patch.est === 'number') target.est = patch.est;
+  if (typeof patch.status === 'string' && VALID_STAGE_STATUSES.has(patch.status as StageStatus)) {
+    const nextStatus = patch.status as StageStatus;
+    if (nextStatus === 'running' && target.status !== 'running') {
+      target.startedAt = now;
+    } else if (nextStatus === 'done' && target.dur == null && target.startedAt) {
+      target.dur = Math.max(1, Math.round((now - target.startedAt) / 1000));
+    }
+    target.status = nextStatus;
+    if (nextStatus === 'done') {
+      target.progress = 1;
+      target.eta = 0;
+      target.sub = undefined;
+    }
+  }
+  if (target.status === 'running' && target.startedAt == null) {
+    target.startedAt = now;
+  }
+  if (patch.progress !== undefined) {
+    target.progress = normalizeProgress(patch.progress);
+    target.rbManaged = true;
+  }
+  if (patch.round && typeof patch.round === 'object') {
+    const r = patch.round as Record<string, unknown>;
+    const prevCur = target.round?.cur;
+    const nextCur = Number(r.cur ?? target.round?.cur ?? 0);
+    target.round = {
+      cur: nextCur,
+      total: Math.max(1, Number(r.total ?? target.round?.total ?? 1)),
+      unit: String(r.unit ?? target.round?.unit ?? 'Epoch'),
+    };
+    target.rbManaged = true;
+    if (patch.progress === undefined && target.progress == null && target.round.total > 0) {
+      target.progress = Math.min(1, target.round.cur / target.round.total);
+    }
+    if (prevCur !== undefined && nextCur !== prevCur && patch.sub === undefined) {
+      target.sub = undefined;
+    }
+  }
+  if (typeof patch.eta === 'number') {
+    target.eta = patch.eta;
+    target.rbManaged = true;
+  } else if (
+    target.status === 'running' &&
+    (patch.progress !== undefined || patch.round !== undefined)
+  ) {
+    const p =
+      target.progress ?? (target.round && target.round.total > 0 ? target.round.cur / target.round.total : null);
+    const est = estimateEtaSec(p, target.startedAt, now, 2);
+    if (est !== undefined) target.eta = est;
+  }
+  if (patch.sub !== undefined) {
+    target.sub = parseStageSub(patch.sub, target.sub, now);
+    target.rbManaged = true;
+  } else if (typeof patch.metric === 'string') {
+    extractMetricSub(target, patch.metric, now);
+  }
+  if (Array.isArray(patch.children)) {
+    target.children = patch.children as StageChild[];
+  } else if (
+    target.round &&
+    target.round.total <= 30 &&
+    (target.round.unit === 'Epoch' || target.round.unit === 'Round')
+  ) {
+    buildRoundChildren(target);
+  }
+}
+
+export class LineTelemetryParser {
+  private traceBuffer: string[] = [];
+  private inTraceback = false;
+  private colabUploadCount = 0;
+
+  parseLine(task: TaskRecord, rawLine: string, now = Date.now()): ParseResult {
+    const line = rawLine.replace(/\r$/, '').trimEnd();
+    if (!line.trim()) return { changed: false };
+    const trimmed = line.trim();
+
+    // 1. Explicit @@RB JSON or compact single-line protocol
+    if (trimmed.startsWith('@@RB ')) {
+      const body = trimmed.slice(5).trim();
+      if (body.startsWith('{')) {
+        try {
+          const obj = JSON.parse(body) as Record<string, unknown>;
+          return applyRbPayload(task, obj, now);
+        } catch {
+          // fall through to normal log if invalid JSON
+        }
+      } else {
+        const compact = parseCompactRbLine(task, body, now);
+        if (compact) return compact;
+      }
+    }
+
+    // 2. ::rb-highlight:: alias
+    if (trimmed.startsWith('::rb-highlight::')) {
+      const text = trimmed.slice('::rb-highlight::'.length).trim();
+      if (text) {
+        pushHighlight(task, 'INFO', text, now);
+        pushLogLine(task, 'info', line, now);
+        task.updatedAt = now;
+        return { changed: true };
+      }
+    }
+
+    const level = inferLogLevel(trimmed);
+    pushLogLine(task, level, trimmed, now);
+    let changed = true;
+
+    // 3. Python Traceback capture
+    if (trimmed.startsWith('Traceback (most recent call last):')) {
+      this.inTraceback = true;
+      this.traceBuffer = [trimmed];
+    } else if (this.inTraceback) {
+      this.traceBuffer.push(trimmed);
+      if (this.traceBuffer.length > 24) this.traceBuffer.shift();
+      if (/^[A-Za-z_][A-Za-z0-9_.]*(Error|Exception):/.test(trimmed)) {
+        this.inTraceback = false;
+        const failIdx = Math.max(
+          0,
+          task.stages.findIndex((s) => s.status === 'running' || s.status === 'failed'),
+        );
+        task.error = {
+          code: 1,
+          stageIdx: failIdx,
+          short: trimmed.slice(0, 120),
+          trace: [...this.traceBuffer],
+          hot: [Math.max(0, this.traceBuffer.length - 2), this.traceBuffer.length - 1],
+        };
+        pushHighlight(task, 'ERROR', trimmed, now);
+      }
+    }
+
+    // 4. Colab usage balance line (e.g. "Compute units balance: 84.20" / "84.2 CU")
+    const cuMatch = trimmed.match(/(?:compute\s*units?(?:\s*balance)?|balance|余额)\s*[:=]\s*(\d+(?:\.\d+)?)/i);
+    if (cuMatch) {
+      const cu = parseFloat(cuMatch[1]);
+      if (Number.isFinite(cu)) {
+        if (task.resources && task.resources.kind === 'gpu') {
+          task.resources.cu = cu;
+        }
+        task.updatedAt = now;
+        return { changed: true, cuUpdate: { cu, raw: trimmed } };
+      }
+    }
+
+    // 5. rclone Transferred progress line
+    // Matches both: "Transferred: 8.20 GiB / 12.80 GiB, 64%, 52.4 MiB/s, ETA 1m32s"
+    // and "--stats-one-line": "8.200 GiB / 12.800 GiB, 64%, 52.400 MiB/s, ETA 1m32s"
+    const rcloneMatch = trimmed.match(
+      /(?:Transferred:\s*)?(\d+(?:\.\d+)?)\s*([KMGT]?i?B)\s*\/\s*(\d+(?:\.\d+)?)\s*([KMGT]?i?B),\s*(\d+)%,\s*(\d+(?:\.\d+)?)\s*([KMGT]?i?B\/s)(?:,\s*ETA\s*([^\s,]+))?/i,
+    );
+    if (rcloneMatch) {
+      const doneGB = parseSizeToGB(rcloneMatch[1], rcloneMatch[2]);
+      const totalGB = parseSizeToGB(rcloneMatch[3], rcloneMatch[4]);
+      const p = clamp01(Number(rcloneMatch[5]) / 100);
+      const speedMBs = parseSpeedToMBs(rcloneMatch[6], rcloneMatch[7]);
+      const etaSec = rcloneMatch[8] ? parseEtaToSec(rcloneMatch[8]) : 0;
+
+      if (task.source === 'transfer' || !task.resources || task.resources.kind === 'transfer') {
+        const xfer = ensureTransferResource(task);
+        xfer.done = Math.round(doneGB * 100) / 100;
+        xfer.total = Math.round(totalGB * 100) / 100;
+        xfer.speed = Math.round(speedMBs * 10) / 10;
+        xfer.peak = Math.max(xfer.peak, xfer.speed);
+        xfer.history.push(xfer.speed);
+        if (xfer.history.length > HISTORY_CAP) xfer.history.shift();
+        const sum = xfer.history.reduce((a, b) => a + b, 0);
+        xfer.avg = Math.round((sum / xfer.history.length) * 10) / 10;
+        upsertKpi(task, { key: 'speed', label: '当前速率', value: `${xfer.speed.toFixed(1)} MB/s` });
+        upsertKpi(task, {
+          key: 'avg',
+          label: '平均速率',
+          value: `${xfer.avg.toFixed(1)} MB/s`,
+          delta: `峰值 ${xfer.peak.toFixed(1)}`,
+        });
+      }
+
+      const st = activeStage(task);
+      if (st) {
+        st.progress = p;
+        st.eta = etaSec;
+        st.metric = `${speedMBs.toFixed(1)} MB/s`;
+      }
+      if (task.source === 'transfer') {
+        task.progress = totalGB > 0 ? clamp01(doneGB / totalGB) : p;
+        task.eta = etaSec;
+      } else {
+        recalcTaskProgress(task);
+      }
+      task.updatedAt = now;
+      return { changed: true };
+    }
+
+    if (/429.*rateLimitExceeded|retry \d+\/\d+/i.test(trimmed)) {
+      if (task.resources && task.resources.kind === 'transfer') {
+        task.resources.retries += 1;
+        upsertKpi(task, {
+          key: 'retries',
+          label: '重试次数',
+          value: String(task.resources.retries),
+          tone: 'warning',
+        });
+      }
+      pushHighlight(task, 'WARN', trimmed.slice(0, 140), now);
+    }
+
+    // 6. Colab lifecycle, GPU allocation & guarded runner telemetry (event-driven observed stages)
+    const createSessionMatch = trimmed.match(/\[colab\]\s+Creating session\s+['"]?([A-Za-z0-9._-]+)['"]?/i);
+    if (createSessionMatch || /\[colab\]\s+requesting runtime/i.test(trimmed)) {
+      if (createSessionMatch && !task.session.includes(createSessionMatch[1])) {
+        task.session = `session: ${createSessionMatch[1]}`;
+      }
+      observeStage(
+        task,
+        'colab_session',
+        '创建 Colab 会话',
+        '创建会话',
+        now,
+        createSessionMatch ? { metric: createSessionMatch[1] } : undefined,
+      );
+    }
+
+    if (/\[colab\]\s+Session READY/i.test(trimmed) || /\[colab\]\s+runtime allocated/i.test(trimmed)) {
+      observeStage(task, 'colab_session', '创建 Colab 会话', '创建会话', now, { markDone: true });
+    }
+
+    const colabUploadMatch = trimmed.match(/\[colab\]\s+Uploaded\s+['"]([^'"]+)['"]\s+to\s+['"]([^'"]+)['"]/i);
+    if (colabUploadMatch) {
+      this.colabUploadCount += 1;
+      const base = colabUploadMatch[2].split(/[\\/]/).pop() || colabUploadMatch[2];
+      const metric = this.colabUploadCount > 1 ? `已上传 ${this.colabUploadCount} 个文件 · ${base}` : base;
+      observeStage(task, 'colab_upload', '上传文件到 Colab', '上传文件', now, { metric });
+    }
+
+    const gpuModelMatch = trimmed.match(
+      /(NVIDIA\s+(?:A100|A800|H100|V100|L4|T4|P100)[^\s,·|]*|Tesla\s+T4|A100-SXM4-\d+GB)/i,
+    );
+    if (gpuModelMatch) {
+      const model = gpuModelMatch[1];
+      const shortMatch = model.match(/(A100|A800|H100|V100|L4|T4)/i);
+      const vramGuess = /80G/i.test(model) ? 80 : /40G/i.test(model) ? 40 : /L4/i.test(model) ? 24 : 16;
+      const gpu = ensureGpuResource(task, {
+        model,
+        short: shortMatch ? `${shortMatch[1].toUpperCase()} ${vramGuess}G` : model.slice(0, 10),
+        vramTotal: vramGuess,
+      });
+      gpu.model = model;
+      if (shortMatch) gpu.short = `${shortMatch[1].toUpperCase()} ${vramGuess}G`;
+      pushHighlight(task, 'INFO', `已分配显卡 · ${model}`, now);
+    }
+
+    // [RECOVERY] colab exec exited ... Switching to non-blocking Drive/session watch mode
+    if (trimmed.includes('[RECOVERY]') && /watch mode/i.test(trimmed)) {
+      task.status = 'reconnecting';
+      const gpu = ensureGpuResource(task);
+      gpu.channel = 'drive';
+      gpu.heartbeatAt = now;
+      gpu.heartbeatAgo = 0;
+      pushHighlight(task, 'WARN', 'WebSocket 断开，已切换至 Drive 心跳监控模式', now);
+    }
+
+    // [WATCH] session=active, elapsed=120.5s, child_alive=True, gpu=87% (24500/40960MB), log_bytes=12345
+    const watchMatch = trimmed.match(
+      /\[WATCH\].*?gpu=(\d+)%\s*\((\d+)\/(\d+)MB\)/i,
+    );
+    if (watchMatch) {
+      const gpu = ensureGpuResource(task);
+      gpu.channel = 'drive';
+      gpu.heartbeatAt = now;
+      gpu.heartbeatAgo = 0;
+      gpu.util = Number(watchMatch[1]);
+      gpu.vramUsed = Math.round((Number(watchMatch[2]) / 1024) * 10) / 10;
+      gpu.vramTotal = Math.round((Number(watchMatch[3]) / 1024) * 10) / 10;
+      const elapsedM = trimmed.match(/\belapsed=([\d.]+)s/i);
+      if (elapsedM) {
+        task.elapsed = Math.round(parseFloat(elapsedM[1]));
+      }
+      if (task.status === 'reconnecting') {
+        gpu.channel = 'drive';
+      }
+    }
+
+    if (/Starting synchronous `colab exec`|Starting synchronous colab exec/i.test(trimmed)) {
+      task.status = 'running';
+      const gpu = ensureGpuResource(task);
+      gpu.channel = 'stream';
+      observeStage(task, 'colab_boot', '初始化远端环境', '初始化环境', now, { metric: '连接远端内核…' });
+    }
+
+    if (/Loaded job config overrides|Enforced 0600 permissions/i.test(trimmed)) {
+      observeStage(task, 'colab_boot', '初始化远端环境', '初始化环境', now, { metric: '加载任务配置…' });
+    }
+    if (/rclone not found; attempting apt-get installation|Downloading rclone from/i.test(trimmed)) {
+      observeStage(task, 'install_rclone', '安装 rclone', '安装 rclone', now, { metric: '安装中…' });
+    }
+    if (/Installed rclone/i.test(trimmed)) {
+      observeStage(task, 'install_rclone', '安装 rclone', '安装 rclone', now, { metric: '安装完成', markDone: true });
+    }
+    if (/Pulling Drive data/i.test(trimmed)) {
+      observeStage(task, 'pull_data', '拉取 Drive 数据', '拉取数据', now);
+      pushHighlight(task, 'INFO', trimmed.replace(/^\[[^\]]+\]\s*/, ''), now);
+    }
+    if (/Extracted archive/i.test(trimmed)) {
+      observeStage(task, 'extract_code', '解压代码归档', '解压代码', now, { markDone: true });
+    }
+    if (/Launching command in\s+/i.test(trimmed)) {
+      observeStage(task, 'exec_job', '执行实验 / 训练', '执行训练', now);
+    }
+    if (/Uploading output_dir ->/i.test(trimmed)) {
+      observeStage(task, 'upload_result', '回传结果到 Drive', '回传结果', now);
+      pushHighlight(task, 'INFO', '正在回传结果到 Google Drive…', now);
+    }
+    if (/Verified Drive upload succeeded/i.test(trimmed)) {
+      observeStage(task, 'upload_result', '回传结果到 Drive', '回传结果', now, { metric: '校验通过', markDone: true });
+      pushHighlight(task, 'DONE', '结果已上传并校验完成 (UPLOAD_COMPLETE.json)', now);
+    }
+    if (/Calling google\.colab\.runtime\.unassign/i.test(trimmed)) {
+      observeStage(task, 'unassign_runtime', '释放 Colab Runtime', '释放 GPU', now);
+      pushHighlight(task, 'INFO', '正在释放 Colab Runtime 停止计费', now);
+    }
+
+    // 7. Generic semantic iteration progress: e.g. "Epoch 6/10", "Trial 3/8", "Model 2/6", "Fold 1/5"
+    const iterParsed = matchSemanticIter(trimmed);
+    if (iterParsed) {
+      ensureObservedExecStage(task, now);
+      const { unit, cur, total } = iterParsed;
+      const st = activeStage(task);
+      if (st) {
+        const roundObj: StageRound = { cur, total, unit };
+        if (st.round && st.round.unit.toLowerCase() !== unit.toLowerCase()) {
+          // Nested inner loop (e.g., Epoch inside Trial): route to st.sub without clobbering outer Trial progress/ETA
+          updateStageSub(st, roundObj, clamp01(cur / total), undefined, now);
+        } else if (!st.rbManaged) {
+          st.round = roundObj;
+          st.progress = clamp01(cur / total);
+          if (total <= 30 && (unit === 'Epoch' || unit === 'Round')) {
+            buildRoundChildren(st);
+          }
+          recalcTaskProgress(task);
+          if (st.startedAt && cur > 0 && cur < total) {
+            const elapsedS = (now - st.startedAt) / 1000;
+            if (elapsedS >= 1) {
+              st.eta = Math.round((elapsedS / cur) * (total - cur));
+              if (task.stagePlan !== 'declared' || task.stages.length <= 1) {
+                task.eta = st.eta;
+              } else {
+                const overallEta = estimateEtaSec(task.progress, task.startedAt || task.createdAt, now, 2);
+                if (overallEta !== undefined) task.eta = overallEta;
+              }
+            }
+          }
+        }
+      }
+    }
+
+    // 8. tqdm-style percentage: " 64%|██████    | 640/1000 [01:12<00:40, 8.85it/s]"
+    const tqdmMatch = trimmed.match(/(\d{1,3})%\|[^|]*\|\s*(\d+)\/(\d+)\s*\[([^<\]]+)<([^,\]]+)/);
+    if (tqdmMatch) {
+      ensureObservedExecStage(task, now);
+      const p = clamp01(Number(tqdmMatch[1]) / 100);
+      const etaSec = parseEtaToSec(tqdmMatch[5]);
+      const st = activeStage(task);
+      if (st) {
+        const stepRound: StageRound = { cur: Number(tqdmMatch[2]), total: Number(tqdmMatch[3]), unit: 'Step' };
+        if (st.round && st.round.unit !== 'Step') {
+          updateStageSub(st, stepRound, p, etaSec, now);
+        } else if (!st.rbManaged) {
+          st.progress = p;
+          st.eta = etaSec;
+          if (!st.round) {
+            st.round = stepRound;
+          } else {
+            st.round.cur = stepRound.cur;
+            st.round.total = stepRound.total;
+          }
+          recalcTaskProgress(task);
+        }
+      }
+      if (task.stages.length <= 1 && !task.stages[0]?.rbManaged) {
+        task.progress = p;
+        task.eta = etaSec;
+      }
+    }
+
+    // 9. Generic ML KPIs (loss=0.214, val_acc=93.6%, eval_loss=0.312, lr=3e-4)
+    const lossM = trimmed.match(/(?:'loss'|\bloss)\s*[:=]\s*([0-9]+(?:\.[0-9]+)?)/i);
+    if (lossM) {
+      ensureObservedExecStage(task, now);
+      const v = Number(lossM[1]).toFixed(3);
+      upsertKpi(task, { key: 'train_loss', label: 'train_loss', short: 'loss', value: v });
+      const st = activeStage(task);
+      if (st && (!st.rbManaged || !st.metric)) st.metric = `loss ${v}`;
+    }
+    const valAccM = trimmed.match(/\bval_acc\s*[:=]\s*([0-9]+(?:\.[0-9]+)?%?)/i);
+    if (valAccM) {
+      ensureObservedExecStage(task, now);
+      const v = valAccM[1].endsWith('%') ? valAccM[1] : `${valAccM[1]}%`;
+      upsertKpi(task, { key: 'val_acc', label: 'val_acc', value: v, tone: 'success' });
+    }
+    const evalLossM = trimmed.match(/(?:'eval_loss'|\beval_loss)\s*[:=]\s*([0-9]+(?:\.[0-9]+)?)/i);
+    if (evalLossM) {
+      upsertKpi(task, {
+        key: 'eval_loss',
+        label: 'eval_loss',
+        value: Number(evalLossM[1]).toFixed(3),
+      });
+    }
+    if (/new best/i.test(trimmed)) {
+      pushHighlight(task, 'BEST', trimmed.slice(0, 140), now);
+    }
+
+    task.updatedAt = now;
+    return { changed };
+  }
+}
+
+function clamp01(v: number): number {
+  return Math.min(1, Math.max(0, v));
+}

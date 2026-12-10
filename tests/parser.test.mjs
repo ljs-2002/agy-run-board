@@ -1,0 +1,418 @@
+import test from 'node:test';
+import assert from 'node:assert/strict';
+import { loadTsModule } from './helper.mjs';
+
+const { LineTelemetryParser } = loadTsModule('src/shared/parser.ts');
+
+function makeTask(overrides = {}) {
+  return {
+    id: 't_test',
+    title: 'Test Task',
+    source: 'colab',
+    status: 'running',
+    pinned: false,
+    createdAt: Date.now(),
+    updatedAt: Date.now(),
+    elapsed: 0,
+    eta: 0,
+    progress: 0,
+    session: 'session: test',
+    command: 'python train.py',
+    resources: null,
+    stages: [{ name: 'Train', status: 'running', progress: 0 }],
+    kpis: [],
+    highlights: [],
+    logs: [],
+    ...overrides,
+  };
+}
+
+test('parses @@RB stage tree, round, KPIs, and highlights', () => {
+  const parser = new LineTelemetryParser();
+  const task = makeTask();
+
+  parser.parseLine(
+    task,
+    '@@RB {"title":"3-Model Compare","stages":[{"name":"Upload","status":"done","dur":40},{"name":"M1 Train","status":"running","round":{"cur":0,"total":5,"unit":"Epoch"}}]}',
+  );
+  assert.equal(task.title, '3-Model Compare');
+  assert.equal(task.stages.length, 2);
+  assert.equal(task.stages[1].children.length, 5);
+
+  parser.parseLine(
+    task,
+    '@@RB {"stage":{"index":1,"progress":0.6,"eta":120,"round":{"cur":3,"total":5,"unit":"Epoch"},"metric":"loss 0.214"},"kpi":{"key":"val_acc","label":"val_acc","value":"93.6%","tone":"success"},"highlight":{"tag":"BEST","text":"epoch 3 best"}}',
+  );
+  assert.equal(task.stages[1].round.cur, 3);
+  assert.equal(task.stages[1].children[0].status, 'done');
+  assert.equal(task.stages[1].children[2].status, 'running');
+  assert.equal(task.kpis[0].value, '93.6%');
+  assert.equal(task.highlights[0].tag, 'BEST');
+});
+
+test('parses rclone progress lines and 429 retry warnings', () => {
+  const parser = new LineTelemetryParser();
+  const task = makeTask({ source: 'transfer' });
+
+  parser.parseLine(task, 'Transferred: 8.20 GiB / 12.80 GiB, 64%, 52.4 MiB/s, ETA 1m32s');
+  assert.equal(task.resources.kind, 'transfer');
+  assert.equal(task.resources.done, 8.2);
+  assert.equal(task.resources.total, 12.8);
+  assert.equal(task.resources.speed, 52.4);
+  assert.equal(task.eta, 92);
+  assert.ok(task.progress > 0.63 && task.progress < 0.65);
+
+  parser.parseLine(task, 'chunk 87: googleapi: Error 429: rateLimitExceeded · retry 1/10 in 2s');
+  assert.equal(task.resources.retries, 1);
+  assert.equal(task.highlights[0].tag, 'WARN');
+});
+
+test('parses colab_exec_guarded recovery, WATCH gpu stats, tqdm, Epoch X/Y, and Traceback', () => {
+  const parser = new LineTelemetryParser();
+  const task = makeTask({ stagePlan: 'declared' });
+
+  parser.parseLine(task, '[colab] runtime allocated · NVIDIA A100-SXM4-40GB');
+  assert.equal(task.resources.kind, 'gpu');
+  assert.equal(task.resources.short, 'A100 40G');
+
+  parser.parseLine(task, '[RECOVERY] colab exec exited (rc=1). Switching to non-blocking Drive/session watch mode...');
+  assert.equal(task.status, 'reconnecting');
+  assert.equal(task.resources.channel, 'drive');
+
+  parser.parseLine(task, '[WATCH] session=active, elapsed=125.4s, child_alive=True, gpu=88% (26400/40960MB), log_bytes=999');
+  assert.equal(task.resources.util, 88);
+  assert.equal(task.resources.vramUsed, 25.8);
+  assert.equal(task.resources.vramTotal, 40);
+  assert.equal(task.elapsed, 125);
+
+  parser.parseLine(task, 'Epoch 4/10 loss=0.312 val_acc=91.2%');
+  assert.equal(task.stages[0].round.cur, 4);
+  assert.equal(task.stages[0].round.total, 10);
+  assert.equal(task.kpis.find((k) => k.key === 'train_loss').value, '0.312');
+  assert.equal(task.kpis.find((k) => k.key === 'val_acc').value, '91.2%');
+
+  parser.parseLine(task, '60%|██████    | 600/1000 [01:00<00:40, 10.0it/s]');
+  assert.equal(task.stages[0].round.unit, 'Epoch');
+  assert.equal(task.stages[0].sub.round.unit, 'Step');
+  assert.equal(task.stages[0].sub.eta, 40);
+
+  parser.parseLine(task, 'Traceback (most recent call last):');
+  parser.parseLine(task, '  File "train.py", line 10, in <module>');
+  parser.parseLine(task, "KeyError: 'uid'");
+  assert.ok(task.error);
+  assert.equal(task.error.short, "KeyError: 'uid'");
+  assert.equal(task.error.trace.length, 3);
+});
+
+test('dynamically observes Colab stages from real logs without hardcoded future steps', () => {
+  const parser = new LineTelemetryParser();
+  const task = makeTask({ stages: [], progress: null, stagePlan: 'observed' });
+
+  parser.parseLine(task, "[colab] Creating session 'tta_tune_ares_w2'...");
+  assert.equal(task.stages.length, 1);
+  assert.equal(task.stages[0].name, '创建 Colab 会话');
+  assert.equal(task.stages[0].status, 'running');
+  assert.equal(task.progress, null);
+
+  parser.parseLine(task, '[colab] Session READY.');
+  assert.equal(task.stages[0].status, 'done');
+
+  parser.parseLine(task, "[colab] Uploaded './tmp_scratch/colab/code.tar.gz' to '/tmp/code.tar.gz'");
+  parser.parseLine(task, "[colab] Uploaded './tmp_scratch/colab/job.json' to '/tmp/colab_job.json'");
+  assert.equal(task.stages.length, 2);
+  assert.equal(task.stages[1].name, '上传文件到 Colab');
+  assert.equal(task.stages[1].status, 'running');
+  assert.ok(task.stages[1].metric.includes('已上传 2 个文件'));
+
+  parser.parseLine(task, "[2026-12-09T07:10:23Z] Starting synchronous `colab exec` for session 'tta_tune_ares_w2'...");
+  assert.equal(task.stages.length, 3);
+  assert.equal(task.stages[1].status, 'done');
+  assert.equal(task.stages[2].name, '初始化远端环境');
+  assert.equal(task.stages[2].status, 'running');
+
+  parser.parseLine(task, '[2026-12-09T07:06:06Z] rclone not found; attempting apt-get installation...');
+  assert.equal(task.stages.length, 4);
+  assert.equal(task.stages[2].status, 'done');
+  assert.equal(task.stages[3].name, '安装 rclone');
+  assert.equal(task.stages[3].status, 'running');
+  assert.equal(task.progress, null); // no fake % while installing rclone
+
+  parser.parseLine(task, '[2026-12-09T07:06:30Z] Pulling Drive data (copy): gdrive:/data -> /content/data');
+  assert.equal(task.stages.length, 5);
+  assert.equal(task.stages[3].status, 'done');
+  assert.equal(task.stages[4].name, '拉取 Drive 数据');
+  assert.equal(task.stages[4].status, 'running');
+
+  parser.parseLine(task, '[2026-12-09T07:07:10Z] Launching command in /content/work: ["python3", "train.py"]');
+  assert.equal(task.stages.length, 6);
+  assert.equal(task.stages[4].status, 'done');
+  assert.equal(task.stages[5].name, '执行实验 / 训练');
+  assert.equal(task.stages[5].status, 'running');
+
+  parser.parseLine(task, 'Epoch 1/3 loss=0.450');
+  assert.equal(task.stages[5].round.cur, 1);
+  assert.equal(task.stages[5].round.total, 3);
+  assert.ok(task.progress > 0.32 && task.progress < 0.34);
+
+  parser.parseLine(task, '[2026-12-09T07:15:00Z] Uploading output_dir -> gdrive:/runs/w2 (attempt 1/3)');
+  assert.equal(task.stages.length, 7);
+  assert.equal(task.stages[5].status, 'done');
+  assert.equal(task.stages[6].name, '回传结果到 Drive');
+
+  parser.parseLine(task, '[2026-12-09T07:15:20Z] Calling google.colab.runtime.unassign() to release Colab VM immediately...');
+  assert.equal(task.stages.length, 8);
+  assert.equal(task.stages[6].status, 'done');
+  assert.equal(task.stages[7].name, '释放 Colab Runtime');
+});
+
+test('skips non-occurring steps in observed mode (e.g. Found rclone at without apt-get)', () => {
+  const parser = new LineTelemetryParser();
+  const task = makeTask({ stages: [], progress: null, stagePlan: 'observed' });
+
+  parser.parseLine(task, "[2026-12-09T07:10:23Z] Starting synchronous `colab exec` for session 's1'...");
+  parser.parseLine(task, '[2026-12-09T07:10:25Z] Found rclone at /usr/bin/rclone');
+  parser.parseLine(task, '[2026-12-09T07:10:26Z] Launching command in /content/work: ["python3", "eval.py"]');
+
+  assert.equal(task.stages.some((s) => s.name === '安装 rclone'), false);
+  assert.equal(task.stages.some((s) => s.name === '拉取 Drive 数据'), false);
+  assert.equal(task.stages.length, 2);
+  assert.equal(task.stages[1].name, '执行实验 / 训练');
+});
+
+test('routes nested inner ep X/Y into stage.sub without ping-ponging outer Trial progress/ETA', () => {
+  const parser = new LineTelemetryParser();
+  const task = makeTask({ stages: [], stagePlan: 'observed' });
+
+  parser.parseLine(
+    task,
+    '@@RB {"stages":[{"name":"DF/day0","status":"running","round":{"cur":7,"total":8,"unit":"Trial"},"progress":0.82,"eta":50,"metric":"T7/8 ep 44/80 best_F1=75.85%"}]}',
+    5000,
+  );
+  assert.equal(task.stagePlan, 'declared');
+  assert.equal(task.stages[0].round.cur, 7);
+  assert.equal(task.stages[0].progress, 0.82);
+  assert.equal(task.stages[0].eta, 50);
+
+  // Plain stdout line from inner epoch loop arrives
+  parser.parseLine(task, 'T7/8 ep 45/80 loss=0.312 best_F1=75.85%', 10000);
+  // Outer stage MUST stay Trial 7/8, 82%, ETA 50s, metric preserved!
+  assert.equal(task.stages[0].round.unit, 'Trial');
+  assert.equal(task.stages[0].round.cur, 7);
+  assert.equal(task.stages[0].progress, 0.82);
+  assert.equal(task.stages[0].eta, 50);
+  assert.equal(task.stages[0].metric, 'T7/8 ep 44/80 best_F1=75.85%');
+  // Inner loop routed to stage.sub
+  assert.ok(task.stages[0].sub);
+  assert.equal(task.stages[0].sub.round.unit, 'Epoch');
+  assert.equal(task.stages[0].sub.round.cur, 45);
+  assert.equal(task.stages[0].sub.round.total, 80);
+  assert.equal(task.stages[0].sub.progress, 45 / 80);
+
+  // Subsequent epoch computes inner ETA independently
+  parser.parseLine(task, 'T7/8 ep 50/80 loss=0.290', 15000);
+  assert.equal(task.stages[0].sub.round.cur, 50);
+  assert.ok(task.stages[0].sub.eta > 0);
+  assert.equal(task.stages[0].eta, 50);
+
+  // Advancing outer Trial resets inner sub cleanly
+  parser.parseLine(
+    task,
+    '@@RB {"stage":{"index":0,"round":{"cur":8,"total":8,"unit":"Trial"},"progress":0.9,"eta":20}}',
+    20000,
+  );
+  assert.equal(task.stages[0].round.cur, 8);
+  assert.equal(task.stages[0].sub, undefined);
+});
+
+test('custom @@RB stage trees are not overwritten by Colab setup log lines', () => {
+  const parser = new LineTelemetryParser();
+  const task = makeTask();
+
+  parser.parseLine(
+    task,
+    '@@RB {"stages":[{"name":"Custom Phase A","status":"running"},{"name":"Custom Phase B","status":"pending"}]}',
+  );
+  parser.parseLine(task, "[2026-12-09T07:10:23Z] Starting synchronous `colab exec` for session 's1'...");
+  parser.parseLine(task, '[2026-12-09T07:06:06Z] rclone not found; attempting apt-get installation...');
+
+  assert.equal(task.stagePlan, 'declared');
+  assert.equal(task.stages.length, 2);
+  assert.equal(task.stages[0].name, 'Custom Phase A');
+  assert.equal(task.stages[0].status, 'running');
+  assert.equal(task.stages[1].status, 'pending');
+});
+
+test('auto-estimates task/stage/sub ETA for @@RB-only streams omitting eta and extracts ep X/Y from metric', () => {
+  const parser = new LineTelemetryParser();
+  const t0 = 1_000_000;
+  const task = makeTask({
+    createdAt: t0,
+    startedAt: t0,
+    stages: [],
+    progress: 0,
+    eta: 0,
+    stagePlan: 'declared',
+  });
+
+  // Initial declared stages at t0
+  parser.parseLine(
+    task,
+    '@@RB {"stages":[{"name":"DF/day0","status":"running","round":{"cur":1,"total":8,"unit":"Trial"},"progress":0.05},{"name":"DF/day1","status":"pending"}]}',
+    t0,
+  );
+  assert.equal(task.eta, 0); // elapsed < 2s, no bogus ETA yet
+
+  // 10s later: @@RB updates stage progress to 0.25 and metric includes ep 20/80 (still no eta field)
+  parser.parseLine(
+    task,
+    '@@RB {"stage":{"index":0,"round":{"cur":2,"total":8,"unit":"Trial"},"progress":0.25,"metric":"T2/8 ep 20/80 best_F1=82.10%"}}',
+    t0 + 10_000,
+  );
+  assert.ok(task.stages[0].eta > 0, `expected stage.eta > 0, got ${task.stages[0].eta}`);
+  assert.ok(task.eta > 0, `expected task.eta > 0, got ${task.eta}`);
+  assert.ok(task.stages[0].sub);
+  assert.equal(task.stages[0].sub.round.unit, 'Epoch');
+  assert.equal(task.stages[0].sub.round.cur, 20);
+  assert.equal(task.stages[0].sub.round.total, 80);
+
+  // 10s later: inner ep advances to 50/80 -> independent sub.eta estimated
+  parser.parseLine(
+    task,
+    '@@RB {"stage":{"index":0,"round":{"cur":2,"total":8,"unit":"Trial"},"progress":0.30,"metric":"T2/8 ep 50/80 best_F1=89.79%"}}',
+    t0 + 20_000,
+  );
+  assert.equal(task.stages[0].sub.round.cur, 50);
+  assert.ok(task.stages[0].sub.eta > 0, `expected sub.eta > 0, got ${task.stages[0].sub.eta}`);
+
+  // Explicit eta in @@RB overrides auto-estimation
+  parser.parseLine(
+    task,
+    '@@RB {"eta":123,"stage":{"index":0,"eta":45,"progress":0.5}}',
+    t0 + 30_000,
+  );
+  assert.equal(task.eta, 123);
+  assert.equal(task.stages[0].eta, 45);
+});
+
+test('defaults GPU resource channel by task source (local for script, stream for colab, ssh for ssh)', () => {
+  const parser = new LineTelemetryParser();
+
+  const localTask = makeTask({ source: 'script' });
+  parser.parseLine(
+    localTask,
+    '@@RB {"resources":{"kind":"gpu","model":"NVIDIA A800 80GB PCIe","short":"A800 80G","util":99,"vramUsed":2.7,"vramTotal":80}}',
+  );
+  assert.equal(localTask.resources.channel, 'local');
+
+  const colabTask = makeTask({ source: 'colab' });
+  parser.parseLine(
+    colabTask,
+    '@@RB {"resources":{"kind":"gpu","model":"Tesla L4","short":"L4","util":65,"vramUsed":8,"vramTotal":24}}',
+  );
+  assert.equal(colabTask.resources.channel, 'stream');
+
+  const sshTask = makeTask({ source: 'ssh' });
+  parser.parseLine(
+    sshTask,
+    '@@RB {"resources":{"kind":"gpu","model":"RTX 4090","short":"4090","util":70,"vramUsed":12,"vramTotal":24,"channel":"local"}}',
+  );
+  assert.equal(sshTask.resources.channel, 'local');
+});
+
+test('out-of-bounds stage.index without name does not overwrite existing stage', () => {
+  const parser = new LineTelemetryParser();
+  const task = makeTask({
+    stages: [{ name: 'Stage 0', status: 'done', dur: 10, metric: 'F1=80%' }],
+    stagePlan: 'observed',
+  });
+
+  parser.parseLine(task, '@@RB {"stage":{"index":9,"status":"running"}}');
+  assert.equal(task.stages.length, 1);
+  assert.equal(task.stages[0].name, 'Stage 0');
+  assert.equal(task.stages[0].status, 'done');
+  assert.equal(task.stages[0].metric, 'F1=80%');
+});
+
+test('multi-stage declared plan does not overwrite overall task.eta with stage 1 Epoch ETA', () => {
+  const parser = new LineTelemetryParser();
+  const t0 = 1_000_000;
+  const task = makeTask({
+    createdAt: t0,
+    startedAt: t0,
+    stages: [],
+    stagePlan: 'declared',
+  });
+
+  parser.parseLine(
+    task,
+    '@@RB {"stages":[{"name":"Stage 1","status":"running"},{"name":"Stage 2","status":"pending"},{"name":"Stage 3","status":"pending"},{"name":"Stage 4","status":"pending"}]}',
+    t0,
+  );
+  // 10s into stage 1: Epoch 5/10 => stage 1 ETA ~ 10s, overall progress = 0.5/4 = 0.125 => overall ETA ~ 70s
+  parser.parseLine(task, 'Epoch 5/10 loss=0.400', t0 + 10_000);
+  assert.equal(task.stages[0].eta, 10);
+  assert.ok(
+    task.eta > 50,
+    `expected overall multi-stage ETA (~70s) instead of single-stage ETA (10s), got ${task.eta}`,
+  );
+});
+
+test('parses compact single-line @@RB shorthand syntax', () => {
+  const parser = new LineTelemetryParser();
+  const task = makeTask({ stages: [], progress: null });
+
+  parser.parseLine(task, '@@RB stages Upload, Train, Eval', 1000);
+  assert.equal(task.stagePlan, 'declared');
+  assert.deepEqual(
+    task.stages.map((s) => [s.name, s.status]),
+    [
+      ['Upload', 'pending'],
+      ['Train', 'pending'],
+      ['Eval', 'pending'],
+    ],
+  );
+
+  parser.parseLine(task, '@@RB stage 2/3 Train 40% acc=82.1%', 2000);
+  assert.equal(task.stages[1].status, 'running');
+  assert.equal(task.stages[1].progress, 0.4);
+  assert.equal(task.stages[1].metric, 'acc=82.1%');
+
+  parser.parseLine(task, '@@RB stage 2/3 Train done acc=85.0%', 3000);
+  assert.equal(task.stages[1].status, 'done');
+  assert.equal(task.stages[1].progress, 1);
+
+  parser.parseLine(task, '@@RB kpi val_acc=93.6% loss=0.214', 3500);
+  assert.equal(task.kpis.length, 2);
+  assert.equal(task.kpis[0].value, '93.6%');
+
+  parser.parseLine(task, '@@RB hl BEST F1=89.1% on day0', 4000);
+  assert.equal(task.highlights[0].tag, 'BEST');
+  assert.equal(task.highlights[0].text, 'F1=89.1% on day0');
+
+  const progTask = makeTask({ stages: [], progress: null });
+  parser.parseLine(progTask, '@@RB prog 45/80', 1000);
+  assert.equal(progTask.progress, 45 / 80);
+});
+
+test('expands semantic iteration progress (Trial/Model/Fold/Batch) while ignoring bare brackets and bogus ratios', () => {
+  const parser = new LineTelemetryParser();
+  const task = makeTask({ stages: [], progress: null });
+
+  parser.parseLine(task, '[3/10] loading worker checkpoint');
+  assert.equal(task.stages.length, 0, 'bare [3/10] must not create progress stage');
+
+  parser.parseLine(task, 'Processing batch 256/128');
+  assert.equal(task.stages.length, 0, 'cur > total must be ignored');
+
+  parser.parseLine(task, 'Model 2/6 evaluating...');
+  assert.equal(task.stages.length, 1);
+  assert.equal(task.stages[0].round.unit, 'Model');
+  assert.equal(task.stages[0].round.cur, 2);
+  assert.equal(task.stages[0].round.total, 6);
+
+  parser.parseLine(task, 'Fold 1/4 val_acc=88.0%');
+  assert.ok(task.stages[0].sub, 'inner Fold inside Model should route to stage.sub');
+  assert.equal(task.stages[0].sub.round.unit, 'Fold');
+  assert.equal(task.stages[0].sub.round.cur, 1);
+  assert.equal(task.stages[0].sub.round.total, 4);
+});

@@ -1,0 +1,6 @@
+# Run Board Always-On Rules
+
+1. **Launch Contract**: Wrap any command expected to run `>10s` or asynchronously (GPU training/eval/benchmark, test suite, sweep, `colab-runner`, `rclone`, SSH, build) with `node ~/.gemini/config/plugins/run-board/dist/rb.cjs run --title "..." --source <colab|transfer|ssh|build|script> --stages "S1,S2,..." -- <cmd...>` (omit `--id`/`--group` for parallel runs; use `rb.cjs init` first only when multiple sequential commands share one card).
+2. **Script Progress Contract**: When authoring or modifying scripts with outer loops (models, datasets, trials, epochs, seeds, batches), emit lightweight progress by default via `@@RB {...}` JSON or compact `@@RB stage 2/6 Name 40% acc=82.1%` / `@@RB prog 45/80 loss=0.21`, announcing each stage's `running` and `done`. Never leave long scripts silent until the end.
+3. **Zero Manual Env-Gating**: `rb.cjs` automatically injects `RUN_BOARD=1`, `RB_PROGRESS=1`, `RUN_BOARD_TASK_ID`, `RB_STAGE_PLAN`, and `PYTHONUNBUFFERED=1`. Detect `RUN_BOARD=1` (or emit unconditionally); never require manual `export` flags to enable progress.
+4. **Full Reference**: Load the `run-board` skill (`SKILL.md`) for `@@RB` JSON schemas, nested `stage.sub`, KPIs, highlights, and sequential `rb.cjs init` usage.

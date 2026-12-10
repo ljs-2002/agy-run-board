@@ -1,0 +1,12 @@
+{
+  "name": "run-board",
+  "displayName": "Run Board",
+  "version": "0.1.8",
+  "description": "Real-time task monitor in the Antigravity sidebar and full-page view for colab-runner, rclone transfers, SSH training, builds, and long-running scripts.",
+  "logo": "assets/logo.svg",
+  "suggestedPrompts": [
+    "Open Run Board to monitor running Colab and transfer tasks",
+    "Run a training script with @@RB multi-stage progress reporting",
+    "Show how to wrap a long-running SSH or build command with Run Board"
+  ]
+}
