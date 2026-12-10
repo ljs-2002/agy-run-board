@@ -7,6 +7,7 @@
     <img alt="Platform" src="https://img.shields.io/badge/Antigravity-Plugin%20%2B%20MCP%20App-6366f1" />
     <img alt="Node" src="https://img.shields.io/badge/node-%3E%3D20-16a34a" />
   </p>
+  <p><strong>English</strong> | <a href="README.zh-CN.md">简体中文</a></p>
 </div>
 
 **Run Board** surfaces every non-trivial command and multi-stage experiment in Antigravity's sidebar (`aux_pane`) and full-page view (`global`), complete with stage trees, nested inner-loop (`Trial` + `Epoch`) progress bars, ETA estimation, transfer speeds, GPU hardware specs, pinned KPIs, highlights, and searchable bounded tail logs.
@@ -87,8 +88,8 @@
 ### Option 2: Build & Sync from Source
 
 ```bash
-git clone https://github.com/<your-username>/run-board.git
-cd run-board
+git clone https://github.com/<your-username>/agy-run-board.git
+cd agy-run-board
 npm install
 npm run build   # Bundles dist/* and syncs to ~/.gemini/config/plugins/run-board/
 ```
@@ -185,6 +186,8 @@ npm run build       # Bundles dist/* (esbuild) & syncs to ~/.gemini/config/plugi
 npm test            # Runs full unit & MCP E2E suite (31 tests)
 npm run pack        # Builds, syncs, and creates release/run-board-v<version>.zip
 ```
+
+> **Automated Releases (GitHub Actions)**: Pushing a `v*` tag matching `plugin.json` (e.g. `git tag v0.1.8 && git push origin v0.1.8`) triggers [`.github/workflows/release.yml`](.github/workflows/release.yml) to run typecheck/build/tests, pack `run-board-v<version>.zip` + `SHA256SUMS.txt`, and publish the GitHub Release automatically.
 
 ### Repository Structure
 
