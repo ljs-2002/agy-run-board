@@ -110,7 +110,6 @@ export function classifyCommand(
     return {
       source: 'colab',
       title: sessionName ? `Colab 实验 · ${sessionName}` : toolSummary || 'Colab 远端实验',
-      groupKey: sessionName ? `colab:${sessionName}` : undefined,
       colabStage: 'exec',
       sessionName,
     };
@@ -126,7 +125,6 @@ export function classifyCommand(
     return {
       source: 'colab',
       title: sessionName ? `Colab 实验 · ${sessionName}` : toolSummary || 'Colab 任务',
-      groupKey: sessionName ? `colab:${sessionName}` : undefined,
       colabStage,
       sessionName,
     };
@@ -138,7 +136,6 @@ export function classifyCommand(
       return {
         source: 'colab',
         title: `Colab 实验 · ${sessionName}`,
-        groupKey: `colab:${sessionName}`,
         colabStage: 'upload_result',
         sessionName,
       };
@@ -463,6 +460,13 @@ async function runTrackedCommand(
         `[run-board] WARN: --id "${opts.taskId}" is actively held by running task ${existing.id} (pid ${ownerPid}); creating independent card ${newId} to prevent parallel overwrite.\n`,
       );
       opts.taskId = newId;
+    } else if (
+      existing &&
+      (existing.status === 'done' || existing.status === 'failed') &&
+      opts.declaredStages?.length &&
+      !opts.stageHint
+    ) {
+      task = null;
     } else {
       task = existing;
     }
@@ -475,6 +479,13 @@ async function runTrackedCommand(
       process.stderr.write(
         `[run-board] WARN: merge key "${effectiveGroup}" is actively held by running task ${existing.id} (pid ${ownerPid}); creating independent card ${newId} to prevent parallel overwrite.\n`,
       );
+    } else if (
+      existing &&
+      (existing.status === 'done' || existing.status === 'failed') &&
+      opts.declaredStages?.length &&
+      !opts.stageHint
+    ) {
+      task = null;
     } else {
       task = existing;
     }

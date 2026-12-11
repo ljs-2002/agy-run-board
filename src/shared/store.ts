@@ -285,7 +285,10 @@ export class RunBoardStore {
   saveTask(task: TaskRecord): TaskRecord {
     clampTaskFootprint(task);
     atomicWriteJson(this.taskPath(task.id), task);
-    if (task.groupKey) {
+    if (
+      task.groupKey &&
+      (task.status === 'running' || task.status === 'reconnecting' || task.status === 'queued')
+    ) {
       this.setGroupTask(task.groupKey, task);
     }
     return task;

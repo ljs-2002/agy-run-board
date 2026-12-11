@@ -840,3 +840,130 @@ test('rb.cjs supports --watch-log/--watch-unit across run and init and emits sil
     fs.rmSync(dir, { recursive: true, force: true });
   }
 });
+
+test('explicit card identity: reusing colab --session creates separate cards and done tasks do not refresh groups.json', () => {
+  const dir = makeTempDir('rb-explicit-id-');
+  const rbPath = path.join(REPO_ROOT, 'dist', 'rb.cjs');
+  const store = new RunBoardStore(dir);
+  try {
+    // 1. Two separate runs sharing --session vega_w1_c1 without --id/--merge-key must NOT merge into one card
+    const r1 = spawnSync(
+      'node',
+      [
+        rbPath,
+        'run',
+        '--title',
+        'Vega Run 1',
+        '--source',
+        'colab',
+        '--stages',
+        'Holmes,Stepwise',
+        '--',
+        'node',
+        '-e',
+        'console.log("exp1")',
+        'colab_exec_guarded.py',
+        '--session',
+        'vega_w1_c1',
+      ],
+      { encoding: 'utf8', env: { ...process.env, RUN_BOARD_DATA_DIR: dir } },
+    );
+    assert.equal(r1.status, 0);
+
+    const r2 = spawnSync(
+      'node',
+      [
+        rbPath,
+        'run',
+        '--title',
+        'Vega Run 2',
+        '--source',
+        'colab',
+        '--stages',
+        'Exp6_r3',
+        '--',
+        'node',
+        '-e',
+        'console.log("exp2")',
+        'colab_exec_guarded.py',
+        '--session',
+        'vega_w1_c1',
+      ],
+      { encoding: 'utf8', env: { ...process.env, RUN_BOARD_DATA_DIR: dir } },
+    );
+    assert.equal(r2.status, 0);
+
+    const tasks = store.listTasks();
+    assert.equal(tasks.length, 2, 'reused colab --session must create independent cards');
+    const card1 = tasks.find((t) => t.title === 'Vega Run 1');
+    const card2 = tasks.find((t) => t.title === 'Vega Run 2');
+    assert.ok(card1 && card2);
+    assert.ok(card1.session.includes('vega_w1_c1') && card2.session.includes('vega_w1_c1'));
+    assert.deepEqual(card1.stages.map((s) => s.name), ['Holmes', 'Stepwise']);
+    assert.deepEqual(card2.stages.map((s) => s.name), ['Exp6_r3']);
+
+    // 2. Explicit --merge-key on a terminal (done) card + fresh --stages (no --stage) starts a fresh card
+    const m1 = spawnSync(
+      'node',
+      [
+        rbPath,
+        'run',
+        '--merge-key',
+        'explicit-k',
+        '--title',
+        'Explicit Old',
+        '--source',
+        'script',
+        '--stages',
+        'OldA,OldB',
+        '--',
+        'node',
+        '-e',
+        'console.log("old ok")',
+      ],
+      { encoding: 'utf8', env: { ...process.env, RUN_BOARD_DATA_DIR: dir } },
+    );
+    assert.equal(m1.status, 0);
+
+    const m2 = spawnSync(
+      'node',
+      [
+        rbPath,
+        'run',
+        '--merge-key',
+        'explicit-k',
+        '--title',
+        'Explicit New',
+        '--source',
+        'script',
+        '--stages',
+        'FreshA,FreshB',
+        '--',
+        'node',
+        '-e',
+        'console.log("fresh ok")',
+      ],
+      { encoding: 'utf8', env: { ...process.env, RUN_BOARD_DATA_DIR: dir } },
+    );
+    assert.equal(m2.status, 0);
+    const mergedCards = store.listTasks().filter((t) => t.title.startsWith('Explicit '));
+    assert.equal(mergedCards.length, 2, 'done merge-key card with new --stages must start a fresh card');
+    const freshCard = mergedCards.find((t) => t.title === 'Explicit New');
+    assert.deepEqual(freshCard?.stages.map((s) => s.name), ['FreshA', 'FreshB']);
+
+    // 3. saveTask on a done card with groupKey must NOT refresh groups.json updatedAt
+    const seeded = store.listTasks()[0];
+    seeded.groupKey = 'done-no-refresh';
+    seeded.status = 'done';
+    store.setGroupTask('done-no-refresh', seeded);
+    const oldGroups = store.getGroups();
+    oldGroups['done-no-refresh'].updatedAt = 123456;
+    fs.writeFileSync(store.groupsFile, JSON.stringify(oldGroups, null, 2), 'utf8');
+
+    seeded.pinned = true;
+    store.saveTask(seeded);
+    assert.equal(store.getGroups()['done-no-refresh'].updatedAt, 123456);
+  } finally {
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
+});
