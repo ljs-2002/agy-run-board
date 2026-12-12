@@ -201,6 +201,8 @@ test('MCP server exposes valid tool metadata, CSP-safe UI HTML, and app-only sta
 test('concurrent rb.cjs run calls sharing --group split into separate cards instead of overwriting', async () => {
   const dir = makeTempDir('rb-parallel-');
   const rbPath = path.join(REPO_ROOT, 'dist', 'rb.cjs');
+  const stopFlag = path.join(dir, 'stop_w1.flag');
+  let close1;
   try {
     const child1 = spawn(
       'node',
@@ -216,14 +218,16 @@ test('concurrent rb.cjs run calls sharing --group split into separate cards inst
         '--',
         'node',
         '-e',
-        'setTimeout(() => console.log("w1 done"), 800)',
+        'const fs=require("fs");const f=process.argv[1];const t=setInterval(()=>{if(fs.existsSync(f)){clearInterval(t);console.log("w1 done");}},30);setTimeout(()=>{clearInterval(t);},8000).unref();',
+        stopFlag,
       ],
       { env: { ...process.env, RUN_BOARD_DATA_DIR: dir }, stdio: ['ignore', 'pipe', 'pipe'] },
     );
+    close1 = new Promise((resolve) => child1.on('close', (code) => resolve(code ?? 1)));
 
     // Wait until child1 writes groups.json so child2 deterministically hits the live-owner guard
     const groupsFile = path.join(dir, 'groups.json');
-    const deadline = Date.now() + 3000;
+    const deadline = Date.now() + 5000;
     while (!fs.existsSync(groupsFile) && Date.now() < deadline) {
       await new Promise((r) => setTimeout(r, 30));
     }
@@ -243,7 +247,7 @@ test('concurrent rb.cjs run calls sharing --group split into separate cards inst
         '--',
         'node',
         '-e',
-        'setTimeout(() => console.log("w2 done"), 400)',
+        'setTimeout(() => console.log("w2 done"), 120)',
       ],
       { env: { ...process.env, RUN_BOARD_DATA_DIR: dir }, stdio: ['ignore', 'pipe', 'pipe'] },
     );
@@ -253,12 +257,14 @@ test('concurrent rb.cjs run calls sharing --group split into separate cards inst
       stderr2 += d.toString('utf8');
     });
 
-    const waitClose = (p) =>
-      new Promise((resolve) => p.on('close', (code) => resolve(code ?? 1)));
-    const [c1, c2] = await Promise.all([waitClose(child1), waitClose(child2)]);
-    assert.equal(c1, 0);
+    const close2 = new Promise((resolve) => child2.on('close', (code) => resolve(code ?? 1)));
+    const c2 = await close2;
     assert.equal(c2, 0);
     assert.ok(stderr2.includes('creating independent card'), `expected concurrency warning, got: ${stderr2}`);
+
+    fs.writeFileSync(stopFlag, '1', 'utf8');
+    const c1 = await close1;
+    assert.equal(c1, 0);
 
     const store = new RunBoardStore(dir);
     const tasks = store.listTasks();
@@ -266,6 +272,10 @@ test('concurrent rb.cjs run calls sharing --group split into separate cards inst
     const titles = tasks.map((t) => t.title).sort();
     assert.deepEqual(titles, ['Parallel Worker 1', 'Parallel Worker 2']);
   } finally {
+    if (!fs.existsSync(stopFlag) && fs.existsSync(dir)) {
+      fs.writeFileSync(stopFlag, '1', 'utf8');
+    }
+    if (close1) await close1;
     fs.rmSync(dir, { recursive: true, force: true });
   }
 });
@@ -503,6 +513,8 @@ test('rb.cjs exec completes colab new cleanly without zombie running state or co
 test('preserves external pinned toggle on running task and scopes colab usage CU probe to colab tasks only', async () => {
   const dir = makeTempDir('rb-pin-cu-');
   const rbPath = path.join(REPO_ROOT, 'dist', 'rb.cjs');
+  const stopFlag = path.join(dir, 'stop_gpu.flag');
+  let closePromise;
   try {
     const child = spawn(
       'node',
@@ -516,15 +528,16 @@ test('preserves external pinned toggle on running task and scopes colab usage CU
         '--',
         'node',
         '-e',
-        'console.log("@@RB " + JSON.stringify({resources:{kind:"gpu",model:"A800",short:"A800",util:80,vramUsed:10,vramTotal:80}})); setTimeout(() => console.log("done"), 700)',
+        'const fs=require("fs");const f=process.argv[1];console.log("@@RB "+JSON.stringify({resources:{kind:"gpu",model:"A800",short:"A800",util:80,vramUsed:10,vramTotal:80}}));const t=setInterval(()=>{if(fs.existsSync(f)){clearInterval(t);console.log("done");}},30);setTimeout(()=>{clearInterval(t);},8000).unref();',
+        stopFlag,
       ],
       { env: { ...process.env, RUN_BOARD_DATA_DIR: dir }, stdio: ['ignore', 'pipe', 'pipe'] },
     );
-    const closePromise = new Promise((resolve) => child.on('close', (c) => resolve(c ?? 1)));
+    closePromise = new Promise((resolve) => child.on('close', (c) => resolve(c ?? 1)));
 
     const store = new RunBoardStore(dir);
     let taskId = '';
-    const deadline = Date.now() + 3000;
+    const deadline = Date.now() + 5000;
     while (Date.now() < deadline) {
       const list = store.listTasks();
       if (list.length === 1 && list[0].resources?.kind === 'gpu') {
@@ -534,7 +547,7 @@ test('preserves external pinned toggle on running task and scopes colab usage CU
         store.saveTask(list[0]);
         break;
       }
-      await new Promise((r) => setTimeout(r, 40));
+      await new Promise((r) => setTimeout(r, 30));
     }
     assert.ok(taskId, 'expected running local GPU task to appear');
 
@@ -553,6 +566,7 @@ test('preserves external pinned toggle on running task and scopes colab usage CU
     });
     assert.equal(uRes.status, 0);
 
+    fs.writeFileSync(stopFlag, '1', 'utf8');
     const exitCode = await closePromise;
     assert.equal(exitCode, 0);
 
@@ -560,6 +574,10 @@ test('preserves external pinned toggle on running task and scopes colab usage CU
     assert.equal(finalTask.pinned, true, 'external pin must not be overwritten by rb.cjs flush');
     assert.equal(finalTask.resources.cu, undefined, 'colab usage must not inject CU onto local script GPU task');
   } finally {
+    if (!fs.existsSync(stopFlag) && fs.existsSync(dir)) {
+      fs.writeFileSync(stopFlag, '1', 'utf8');
+    }
+    if (closePromise) await closePromise;
     fs.rmSync(dir, { recursive: true, force: true });
   }
 });
@@ -612,7 +630,7 @@ test('deferMs suppresses fast commands with zero disk clutter while materializin
     fs.writeFileSync(
       slowSpec,
       JSON.stringify({
-        commandLine: 'node -e "console.log(\'line_one_preserved\'); setTimeout(() => console.log(\'line_two\'), 350)"',
+        commandLine: 'node -e "console.log(\'line_one_preserved\'); setTimeout(() => console.log(\'line_two\'), 450)"',
         deferMs: 120,
       }),
       'utf8',

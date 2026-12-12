@@ -757,12 +757,17 @@ async function runTrackedCommand(
     else bufOut = remainder;
 
     const lineTs = Date.now();
+    let urgentFlush = false;
     for (const line of parts) {
       if (!line.trim()) continue;
+      const hadResources = Boolean(task!.resources);
       const res = parser.parseLine(task!, line, lineTs);
       noteProgressChange(lineTs);
       if (res.cuUpdate) {
         store.saveColabMeta({ cu: res.cuUpdate.cu, updatedAt: lineTs, raw: res.cuUpdate.raw });
+      }
+      if (!hadResources && task!.resources != null) {
+        urgentFlush = true;
       }
       if (!materialized && (res.suppressedLog || task!.resources != null || task!.stages.length > 0)) {
         materialize();
@@ -777,7 +782,7 @@ async function runTrackedCommand(
       }
       if (res.changed) dirty = true;
     }
-    flushIfNeeded(false);
+    flushIfNeeded(urgentFlush);
   };
 
   child.stdout?.on('data', (d: Buffer) => handleChunk(d, false));
