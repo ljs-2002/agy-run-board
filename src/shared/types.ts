@@ -12,6 +12,12 @@ export interface LogWatchRule {
   mode?: 'auto' | 'ratio' | 'pct';
 }
 
+export interface ProgressRateState {
+  lastP: number;
+  lastTs: number;
+  emaRate?: number;
+}
+
 export interface StageRound {
   cur: number;
   total: number;
@@ -25,6 +31,7 @@ export interface StageSubProgress {
   eta?: number;
   startedAt?: number;
   progressUpdatedAt?: number;
+  rate?: ProgressRateState;
 }
 
 export interface StageChild {
@@ -53,6 +60,7 @@ export interface TaskStage {
   children?: StageChild[];
   startedAt?: number;
   progressUpdatedAt?: number;
+  rate?: ProgressRateState;
 }
 
 export interface GpuResources {
@@ -156,6 +164,7 @@ export interface TaskRecord {
   eta: number;
   progress: number | null;
   progressUpdatedAt?: number;
+  rate?: ProgressRateState;
   session: string;
   command: string;
   pid?: number;

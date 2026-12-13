@@ -8,6 +8,7 @@ import {
   LogLevel,
   LogWatchRule,
   MetaSeg,
+  ProgressRateState,
   StageChild,
   StageRound,
   StageStatus,
@@ -316,6 +317,106 @@ export function recalcTaskProgress(task: TaskRecord, now?: number): void {
   }
 }
 
+export function recalcTaskEta(task: TaskRecord, now = Date.now()): void {
+  if (task.status === 'done' || task.status === 'failed') {
+    task.eta = 0;
+    return;
+  }
+  if (task.status !== 'running' && task.status !== 'reconnecting') {
+    task.eta = 0;
+    return;
+  }
+
+  if (task.stages.length === 0) {
+    if (task.progress != null && task.progress >= 1) {
+      task.eta = 0;
+      return;
+    }
+    const { rate, eta } = updateRateAndEstimateEta(
+      task.rate,
+      task.progress,
+      task.startedAt || task.createdAt,
+      now,
+      2,
+    );
+    task.rate = rate;
+    if (eta !== undefined) {
+      task.eta = eta;
+    }
+    return;
+  }
+
+  const cur = task.stages.find((s) => s.status === 'running');
+  let runningRem: number | undefined;
+  if (cur) {
+    let rem: number | undefined;
+    if (typeof cur.eta === 'number' && Number.isFinite(cur.eta) && cur.eta > 0) {
+      rem = cur.eta;
+    } else if (cur.progress != null && cur.progress >= 1) {
+      rem = 0;
+    } else if (
+      cur.progress != null &&
+      cur.progress < 1 &&
+      cur.rate?.emaRate != null &&
+      cur.rate.emaRate > 0
+    ) {
+      rem = Math.max(1, Math.round((1 - cur.progress) / cur.rate.emaRate));
+    } else if (cur.progress != null && cur.progress > 0.005 && cur.progress < 1) {
+      rem = estimateEtaSec(cur.progress, cur.startedAt, now, 2);
+    } else if (typeof cur.est === 'number' && Number.isFinite(cur.est) && cur.est > 0) {
+      const stElapsed = cur.startedAt ? Math.max(0, (now - cur.startedAt) / 1000) : 0;
+      rem = stElapsed < cur.est ? Math.max(1, Math.round(cur.est - stElapsed)) : undefined;
+    }
+    if (cur.sub?.eta != null && Number.isFinite(cur.sub.eta) && cur.sub.eta > 0) {
+      rem = rem === undefined ? cur.sub.eta : Math.max(rem, cur.sub.eta);
+    }
+    if (cur.progressUpdatedAt && cur.progressUpdatedAt > (task.progressUpdatedAt ?? 0)) {
+      task.progressUpdatedAt = cur.progressUpdatedAt;
+    }
+    runningRem = rem;
+  }
+
+  if (task.stagePlan !== 'declared') {
+    task.eta = runningRem !== undefined ? Math.max(0, Math.round(runningRem)) : 0;
+    return;
+  }
+
+  let curStageRate: number | undefined;
+  if (cur?.rate?.emaRate != null && cur.rate.emaRate > 0) {
+    curStageRate = cur.rate.emaRate;
+  } else if (
+    cur &&
+    cur.progress != null &&
+    cur.progress >= 0 &&
+    cur.progress < 0.995 &&
+    runningRem != null &&
+    runningRem > 0
+  ) {
+    curStageRate = (1 - cur.progress) / runningRem;
+  } else if (
+    cur &&
+    cur.progress != null &&
+    cur.progress > 0.005 &&
+    cur.startedAt &&
+    now - cur.startedAt >= 2000
+  ) {
+    curStageRate = cur.progress / ((now - cur.startedAt) / 1000);
+  }
+
+  let pendingEst = 0;
+  for (const s of task.stages) {
+    if (s.status !== 'pending') continue;
+    if (typeof s.est === 'number' && Number.isFinite(s.est) && s.est > 0) {
+      pendingEst += s.est;
+    } else if (curStageRate != null && curStageRate > 0) {
+      pendingEst += 1 / curStageRate;
+    }
+  }
+
+  const totalRem = (runningRem ?? 0) + pendingEst;
+  task.eta = totalRem > 0 ? Math.max(1, Math.round(totalRem)) : 0;
+}
+
 export function observeStage(
   task: TaskRecord,
   key: string,
@@ -366,6 +467,7 @@ export function observeStage(
   }
 
   recalcTaskProgress(task);
+  recalcTaskEta(task, now);
   return true;
 }
 
@@ -581,28 +683,75 @@ export function applyRbPayload(
   }
 
   if (rawObj.eta === undefined) {
-    if (task.status === 'done' || task.status === 'failed') {
-      task.eta = 0;
-    } else if (task.status === 'running') {
-      const refStart = task.startedAt || task.createdAt || now;
-      const elapsedS = Math.max(task.elapsed || 0, (now - refStart) / 1000);
-      if (task.progress != null && task.progress > 0.005 && task.progress < 1 && elapsedS >= 2) {
-        task.eta = Math.max(1, Math.round((elapsedS * (1 - task.progress)) / task.progress));
-      } else {
-        const curStage = activeStage(task);
-        if (
-          curStage?.eta &&
-          curStage.eta > 0 &&
-          (task.stagePlan !== 'declared' || task.stages.length === 1)
-        ) {
-          task.eta = curStage.eta;
-        }
-      }
-    }
+    recalcTaskEta(task, now);
+  } else if (rawObj.progress !== undefined && task.stages.length === 0 && task.progress != null) {
+    task.rate = updateRateAndEstimateEta(
+      task.rate,
+      task.progress,
+      task.startedAt || task.createdAt,
+      now,
+      2,
+    ).rate;
   }
 
   task.updatedAt = now;
   return { changed: true, suppressedLog: true };
+}
+
+const EMA_ALPHA = 0.3;
+const EMA_MIN_DT_MS = 500;
+
+function updateRateAndEstimateEta(
+  prev: ProgressRateState | undefined,
+  progress: number | null | undefined,
+  startedAt: number | undefined,
+  now: number,
+  minInitialSec = 1,
+): { rate: ProgressRateState | undefined; eta: number | undefined } {
+  if (progress == null || !Number.isFinite(progress)) {
+    return { rate: prev, eta: undefined };
+  }
+  const p = clamp01(progress);
+  if (p >= 1) {
+    return { rate: { lastP: 1, lastTs: now, emaRate: prev?.emaRate }, eta: 0 };
+  }
+  if (p <= 0) {
+    return {
+      rate: { lastP: 0, lastTs: startedAt != null && startedAt <= now ? startedAt : now },
+      eta: undefined,
+    };
+  }
+
+  let state: ProgressRateState;
+  if (!prev || p < prev.lastP - 1e-6) {
+    if (startedAt != null && now - startedAt >= minInitialSec * 1000) {
+      state = { lastP: 0, lastTs: startedAt };
+    } else {
+      return { rate: { lastP: p, lastTs: now }, eta: undefined };
+    }
+  } else {
+    state = { ...prev };
+  }
+
+  const dp = p - state.lastP;
+  const dtMs = now - state.lastTs;
+  if (dp > 1e-6) {
+    const minDt = state.emaRate == null ? minInitialSec * 1000 : EMA_MIN_DT_MS;
+    if (dtMs >= minDt) {
+      const instRate = dp / (dtMs / 1000);
+      if (Number.isFinite(instRate) && instRate > 0) {
+        state.emaRate =
+          state.emaRate == null ? instRate : EMA_ALPHA * instRate + (1 - EMA_ALPHA) * state.emaRate;
+      }
+      state.lastP = p;
+      state.lastTs = now;
+    }
+  }
+
+  if (state.emaRate != null && state.emaRate > 0) {
+    return { rate: state, eta: Math.max(1, Math.round((1 - p) / state.emaRate)) };
+  }
+  return { rate: state, eta: undefined };
 }
 
 function estimateEtaSec(
@@ -645,10 +794,15 @@ function parseStageSub(raw: unknown, prev: StageSubProgress | null | undefined, 
       : round && round.total > 0
         ? clamp01(round.cur / round.total)
         : prev?.progress ?? null;
-  let eta = typeof s.eta === 'number' && Number.isFinite(s.eta) ? Math.max(0, Math.round(s.eta)) : undefined;
-  if (eta === undefined) {
-    eta = estimateEtaSec(progress, startedAt, now, 1);
-  }
+  const { rate, eta: emaEta } = updateRateAndEstimateEta(
+    sameLoop ? prev?.rate : undefined,
+    progress,
+    startedAt,
+    now,
+    1,
+  );
+  const eta =
+    typeof s.eta === 'number' && Number.isFinite(s.eta) ? Math.max(0, Math.round(s.eta)) : emaEta;
   return {
     label: typeof s.label === 'string' ? s.label : undefined,
     round,
@@ -656,6 +810,7 @@ function parseStageSub(raw: unknown, prev: StageSubProgress | null | undefined, 
     eta,
     startedAt,
     progressUpdatedAt: progress != null ? now : prev?.progressUpdatedAt,
+    rate,
   };
 }
 
@@ -673,10 +828,14 @@ function updateStageSub(
     prev.round.unit.toLowerCase() === round.unit.toLowerCase() &&
     round.cur >= prev.round.cur;
   const startedAt = sameLoop && prev?.startedAt ? prev.startedAt : now;
-  let eta = etaSec;
-  if (eta === undefined) {
-    eta = estimateEtaSec(progress, startedAt, now, 1);
-  }
+  const { rate, eta: emaEta } = updateRateAndEstimateEta(
+    sameLoop ? prev?.rate : undefined,
+    progress,
+    startedAt,
+    now,
+    1,
+  );
+  const eta = etaSec !== undefined ? etaSec : emaEta;
   st.sub = {
     label: prev?.label,
     round,
@@ -684,6 +843,7 @@ function updateStageSub(
     eta,
     startedAt,
     progressUpdatedAt: progress != null ? now : prev?.progressUpdatedAt,
+    rate,
   };
 }
 
@@ -990,6 +1150,9 @@ function normalizeStageInput(s: Record<string, unknown>, now: number): TaskStage
   if (s.progress !== undefined || s.eta !== undefined) {
     st.rbManaged = true;
   }
+  if (st.status === 'running' && st.progress != null && st.progress >= 0 && st.progress < 1) {
+    st.rate = { lastP: st.progress, lastTs: now };
+  }
   if (s.sub !== undefined) {
     st.sub = parseStageSub(s.sub, null, now);
     st.rbManaged = true;
@@ -1014,6 +1177,9 @@ function mergeStagePatch(target: TaskStage, patch: Record<string, unknown>, now:
     const nextStatus = patch.status as StageStatus;
     if (nextStatus === 'running' && target.status !== 'running') {
       target.startedAt = now;
+      target.eta = undefined;
+      target.sub = undefined;
+      target.rate = undefined;
     } else if (nextStatus === 'done' && target.dur == null && target.startedAt) {
       target.dur = Math.max(1, Math.round((now - target.startedAt) / 1000));
     }
@@ -1053,20 +1219,37 @@ function mergeStagePatch(target: TaskStage, patch: Record<string, unknown>, now:
   if (typeof patch.eta === 'number') {
     target.eta = patch.eta;
     target.rbManaged = true;
+    if (target.status === 'running' && (patch.progress !== undefined || patch.round !== undefined)) {
+      const p =
+        target.progress ?? (target.round && target.round.total > 0 ? target.round.cur / target.round.total : null);
+      target.rate = updateRateAndEstimateEta(target.rate, p, target.startedAt, now, 2).rate;
+    }
   } else if (
     target.status === 'running' &&
     (patch.progress !== undefined || patch.round !== undefined)
   ) {
     const p =
       target.progress ?? (target.round && target.round.total > 0 ? target.round.cur / target.round.total : null);
-    const est = estimateEtaSec(p, target.startedAt, now, 2);
-    if (est !== undefined) target.eta = est;
+    const { rate, eta: emaEta } = updateRateAndEstimateEta(target.rate, p, target.startedAt, now, 2);
+    target.rate = rate;
+    if (emaEta !== undefined) target.eta = emaEta;
   }
   if (patch.sub !== undefined) {
     target.sub = parseStageSub(patch.sub, target.sub, now);
     target.rbManaged = true;
   } else if (typeof patch.metric === 'string') {
     extractMetricSub(target, patch.metric, now);
+  }
+  if (
+    patch.eta === undefined &&
+    target.status === 'running' &&
+    target.sub?.eta != null &&
+    target.sub.eta > 0 &&
+    target.eta != null &&
+    target.eta > 0 &&
+    target.eta < target.sub.eta
+  ) {
+    target.eta = target.sub.eta;
   }
   if (Array.isArray(patch.children)) {
     target.children = patch.children as StageChild[];
@@ -1125,12 +1308,16 @@ function applyTransferTelemetry(
 
   const p = clamp01(opts.progress);
   const st = activeStage(task);
-  const etaSec =
-    opts.etaSec !== undefined
-      ? opts.etaSec
-      : p >= 1
-        ? 0
-        : estimateEtaSec(p, st?.startedAt || task.startedAt || task.createdAt, now, 1);
+  const rateRes = updateRateAndEstimateEta(
+    st ? st.rate : task.rate,
+    p,
+    st?.startedAt || task.startedAt || task.createdAt,
+    now,
+    1,
+  );
+  if (st) st.rate = rateRes.rate;
+  else task.rate = rateRes.rate;
+  const etaSec = opts.etaSec !== undefined ? opts.etaSec : p >= 1 ? 0 : rateRes.eta;
 
   if (st) {
     st.progress = p;
@@ -1146,13 +1333,16 @@ function applyTransferTelemetry(
       task.progress =
         opts.totalGB && opts.totalGB > 0 && opts.doneGB != null ? clamp01(opts.doneGB / opts.totalGB) : p;
       task.progressUpdatedAt = now;
-      if (etaSec !== undefined) task.eta = etaSec;
+      if (etaSec !== undefined) {
+        task.eta = etaSec;
+      }
     } else {
       recalcTaskProgress(task, now);
-      if (etaSec != null && etaSec > 0) task.eta = etaSec;
+      recalcTaskEta(task, now);
     }
   } else {
     recalcTaskProgress(task, now);
+    recalcTaskEta(task, now);
   }
   task.updatedAt = now;
 }
@@ -1236,13 +1426,20 @@ export class LineTelemetryParser {
             prev && !prev.round && prev.label === unit && progress >= (prev.progress ?? 0),
           );
           const startedAt = samePct && prev?.startedAt ? prev.startedAt : now;
-          const eta = progress >= 1 ? 0 : estimateEtaSec(progress, startedAt, now, 1);
+          const { rate, eta } = updateRateAndEstimateEta(
+            samePct ? prev?.rate : undefined,
+            progress,
+            startedAt,
+            now,
+            1,
+          );
           st.sub = {
             label: unit,
             progress,
             eta,
             startedAt,
             progressUpdatedAt: now,
+            rate,
           };
         }
         st.progressUpdatedAt = now;
@@ -1252,24 +1449,31 @@ export class LineTelemetryParser {
         } else {
           task.progressUpdatedAt = now;
         }
+        recalcTaskEta(task, now);
       } else if (st) {
         if (roundObj) st.round = roundObj;
         st.progress = progress;
         st.progressUpdatedAt = now;
         if (g?.metric) st.metric = g.metric.trim();
-        st.eta = progress >= 1 ? 0 : estimateEtaSec(progress, st.startedAt, now, 1);
+        const { rate, eta } = updateRateAndEstimateEta(st.rate, progress, st.startedAt, now, 1);
+        st.rate = rate;
+        st.eta = eta;
         recalcTaskProgress(task, now);
-        if (task.stagePlan !== 'declared' || task.stages.length <= 1) {
-          if (st.eta !== undefined) task.eta = st.eta;
-        } else {
-          const overallEta = estimateEtaSec(task.progress, task.startedAt || task.createdAt, now, 2);
-          if (overallEta !== undefined) task.eta = overallEta;
-        }
+        recalcTaskEta(task, now);
       } else {
         task.progress = progress;
         task.progressUpdatedAt = now;
-        const est = progress >= 1 ? 0 : estimateEtaSec(progress, task.startedAt || task.createdAt, now, 1);
-        if (est !== undefined) task.eta = est;
+        const { rate, eta } = updateRateAndEstimateEta(
+          task.rate,
+          progress,
+          task.startedAt || task.createdAt,
+          now,
+          1,
+        );
+        task.rate = rate;
+        if (eta !== undefined) {
+          task.eta = eta;
+        }
       }
 
       task.updatedAt = now;
@@ -1602,6 +1806,7 @@ export class LineTelemetryParser {
           updateStageSub(st, roundObj, clamp01(cur / total), undefined, now);
           st.progressUpdatedAt = now;
           task.progressUpdatedAt = now;
+          recalcTaskEta(task, now);
         } else if (!st.rbManaged) {
           st.round = roundObj;
           st.progress = clamp01(cur / total);
@@ -1610,18 +1815,12 @@ export class LineTelemetryParser {
             buildRoundChildren(st);
           }
           recalcTaskProgress(task, now);
-          if (st.startedAt && cur > 0 && cur < total) {
-            const elapsedS = (now - st.startedAt) / 1000;
-            if (elapsedS >= 1) {
-              st.eta = Math.round((elapsedS / cur) * (total - cur));
-              if (task.stagePlan !== 'declared' || task.stages.length <= 1) {
-                task.eta = st.eta;
-              } else {
-                const overallEta = estimateEtaSec(task.progress, task.startedAt || task.createdAt, now, 2);
-                if (overallEta !== undefined) task.eta = overallEta;
-              }
-            }
+          const { rate, eta } = updateRateAndEstimateEta(st.rate, st.progress, st.startedAt, now, 1);
+          st.rate = rate;
+          if (eta !== undefined) {
+            st.eta = eta;
           }
+          recalcTaskEta(task, now);
         }
       }
     }
@@ -1639,9 +1838,11 @@ export class LineTelemetryParser {
           updateStageSub(st, stepRound, p, etaSec, now);
           st.progressUpdatedAt = now;
           task.progressUpdatedAt = now;
+          recalcTaskEta(task, now);
         } else if (!st.rbManaged) {
           st.progress = p;
           st.progressUpdatedAt = now;
+          st.rate = updateRateAndEstimateEta(st.rate, p, st.startedAt, now, 1).rate;
           st.eta = etaSec;
           if (!st.round) {
             st.round = stepRound;
@@ -1650,11 +1851,13 @@ export class LineTelemetryParser {
             st.round.total = stepRound.total;
           }
           recalcTaskProgress(task, now);
+          recalcTaskEta(task, now);
         }
       }
-      if (task.stages.length <= 1 && !task.stages[0]?.rbManaged) {
+      if (task.stages.length === 0) {
         task.progress = p;
         task.progressUpdatedAt = now;
+        task.rate = updateRateAndEstimateEta(task.rate, p, task.startedAt || task.createdAt, now, 1).rate;
         task.eta = etaSec;
       }
     }

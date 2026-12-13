@@ -551,6 +551,8 @@ function renderResources(t: TaskRecord): string {
   if (r.kind === 'transfer') {
     const done = t.status === 'done';
     const tp = r.total > 0 ? r.done / r.total : t.progress || 0;
+    const curSt = (t.stages || []).find((s) => s.status === 'running');
+    const xferEta = curSt?.eta && curSt.eta > 0 ? curSt.eta : t.eta;
     return `<section class="d-sec" data-key="sec-res">
       <div class="sec-head"><h3>传输状态</h3><span class="sec-sub">rclone</span>
         <span class="sec-right"><span class="chan t-${done ? 'success' : 'info'}"><span class="dot ${done ? '' : 'pulse'}"></span>${done ? '传输完成' : '传输中'}</span></span></div>
@@ -562,7 +564,7 @@ function renderResources(t: TaskRecord): string {
       ${meter('已传输', `${fmtTransferGB(r.done)} / ${fmtTransferGB(r.total)} · ${pct(tp)}`, tp, done ? 'success' : 'info')}
       <div class="stats cols-3">
         ${stat('并发', r.transfers ? `${r.transfers} transfers` : 'default', r.chunk ? `chunk ${r.chunk}` : '')}
-        ${stat('剩余', fmtTransferGB(Math.max(0, r.total - r.done)), done ? '—' : `ETA ${fmtEta(t.eta)}`)}
+        ${stat('剩余', fmtTransferGB(Math.max(0, r.total - r.done)), done ? '—' : xferEta > 0 ? `ETA ${fmtEta(xferEta)}` : '—')}
         ${stat('重试', String(r.retries || 0), r.retries ? 'rate limit / retry' : '无', r.retries ? 'warning' : '')}
       </div>
       ${r.src && r.dest ? `<div class="path mono"><span>${esc(r.src)}</span>${icon('arrowRight', 12)}<span>${esc(r.dest)}</span></div>` : ''}
@@ -888,7 +890,7 @@ function renderSettings(): string {
           </div>
         </div>
       </div>
-      <div class="dr-foot"><span>设置自动保存于本地</span><span class="mono">run-board v0.1.13</span></div>
+      <div class="dr-foot"><span>设置自动保存于本地</span><span class="mono">run-board v0.1.14</span></div>
     </aside>
   </div>`;
 }
@@ -1078,7 +1080,7 @@ function render(): void {
 /* =====================================================================
    MCP APP CLIENT & DATA SYNC
    ===================================================================== */
-const app = new App({ name: 'Run Board', version: '0.1.13' });
+const app = new App({ name: 'Run Board', version: '0.1.14' });
 let isFetching = false;
 let pollTimer: number | null = null;
 let fetchingLogId: string | null = null;

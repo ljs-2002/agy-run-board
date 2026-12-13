@@ -333,7 +333,7 @@ test('out-of-bounds stage.index without name does not overwrite existing stage',
   assert.equal(task.stages[0].metric, 'F1=80%');
 });
 
-test('multi-stage declared plan does not overwrite overall task.eta with stage 1 Epoch ETA', () => {
+test('multi-stage declared plan extrapolates remaining pending stages using recent stage rate or pending est', () => {
   const parser = new LineTelemetryParser();
   const t0 = 1_000_000;
   const task = makeTask({
@@ -348,13 +348,26 @@ test('multi-stage declared plan does not overwrite overall task.eta with stage 1
     '@@RB {"stages":[{"name":"Stage 1","status":"running"},{"name":"Stage 2","status":"pending"},{"name":"Stage 3","status":"pending"},{"name":"Stage 4","status":"pending"}]}',
     t0,
   );
-  // 10s into stage 1: Epoch 5/10 => stage 1 ETA ~ 10s, overall progress = 0.5/4 = 0.125 => overall ETA ~ 70s
+  // 10s into stage 1: Epoch 5/10 => stage 1 ETA = 10s, rate = 0.05/s => 3 pending stages = 60s => total = 70s
   parser.parseLine(task, 'Epoch 5/10 loss=0.400', t0 + 10_000);
   assert.equal(task.stages[0].eta, 10);
-  assert.ok(
-    task.eta > 50,
-    `expected overall multi-stage ETA (~70s) instead of single-stage ETA (10s), got ${task.eta}`,
+  assert.equal(task.eta, 70);
+
+  // When pending stages declare est, overall ETA adds stage 1 ETA + explicit pending est (10 + 30*3 = 100s)
+  const taskWithEst = makeTask({
+    createdAt: t0,
+    startedAt: t0,
+    stages: [],
+    stagePlan: 'declared',
+  });
+  parser.parseLine(
+    taskWithEst,
+    '@@RB {"stages":[{"name":"Stage 1","status":"running"},{"name":"Stage 2","status":"pending","est":30},{"name":"Stage 3","status":"pending","est":30},{"name":"Stage 4","status":"pending","est":30}]}',
+    t0,
   );
+  parser.parseLine(taskWithEst, 'Epoch 5/10 loss=0.400', t0 + 10_000);
+  assert.equal(taskWithEst.stages[0].eta, 10);
+  assert.equal(taskWithEst.eta, 100);
 });
 
 test('parses compact single-line @@RB shorthand syntax', () => {
@@ -655,4 +668,128 @@ test('inferLogLevel ignores benign null/zero/metric fields while flagging real e
   assert.equal(task.logs[0].seq, 11);
   assert.equal(task.logs[task.logs.length - 1].seq, 510);
   assert.equal(task.logSeq, 510);
+});
+
+test('uses tqdm-style EMA recent-speed estimation across fast setup, cold-start speedup, burst flushes, and sub-loops', () => {
+  const parser = new LineTelemetryParser();
+  const t0 = 1_000_000;
+  const task = makeTask({
+    createdAt: t0,
+    startedAt: t0,
+    stages: [],
+    progress: 0,
+    eta: 0,
+    stagePlan: 'declared',
+  });
+
+  // Scenario A: Fast Setup (91s) -> Long Stage 2 (40.5m elapsed at 37%) -> Pending Stage 3
+  parser.parseLine(
+    task,
+    '@@RB {"stages":[{"name":"Setup","status":"running"},{"name":"logit_tr_cross","status":"pending"},{"name":"loo","status":"pending"}]}',
+    t0,
+  );
+  const t1 = t0 + 91_000;
+  parser.parseLine(task, '@@RB {"stage":{"index":0,"status":"done","dur":91}}', t1);
+  parser.parseLine(task, '@@RB {"stage":{"index":1,"status":"running"}}', t1);
+
+  const t2 = t1 + 2_430_000;
+  parser.parseLine(
+    task,
+    '@@RB {"stage":{"index":1,"round":{"cur":3428,"total":9200,"unit":"Batch"},"progress":0.3726,"sub":{"label":"Holmes/wo_logit_tr_lr1e-3 s1","round":{"cur":668,"total":920,"unit":"Batch"},"progress":0.726,"eta":91}}}',
+    t2,
+  );
+  assert.ok(task.stages[1].eta > 4000, `expected stage 2 eta > 4000s, got ${task.stages[1].eta}`);
+  // Extrapolates Stage 2 remaining (~4092s) + Pending Stage 3 (~6522s) = ~10614s instead of polluted 50m (3000s)
+  assert.ok(
+    task.eta > task.stages[1].eta * 2,
+    `expected task.eta (~10614s) > 2x stage 2 eta (${task.stages[1].eta}s), got ${task.eta}`,
+  );
+
+  // Explicit override takes precedence
+  parser.parseLine(task, '@@RB {"eta":500}', t2 + 1000);
+  assert.equal(task.eta, 500);
+
+  // Transition Stage 2 done and final Stage 3 (loo) running: resets stage rate cleanly with zero pollution
+  const t3 = t2 + 4_500_000;
+  parser.parseLine(task, '@@RB {"stage":{"index":1,"status":"done"}}', t3);
+  parser.parseLine(task, '@@RB {"stage":{"index":2,"status":"running"}}', t3);
+  parser.parseLine(task, '@@RB {"stage":{"index":2,"progress":0.2}}', t3 + 600_000);
+  assert.equal(task.stages[2].eta, 2400);
+  assert.equal(task.eta, 2400);
+
+  // Scenario B: Cold-start slow (0 -> 5% in 100s), then 5% every 5s => EMA converges toward recent speed (~83s vs global 292s)
+  const emaTask = makeTask({
+    createdAt: t0,
+    startedAt: t0,
+    stages: [{ name: 'Train', status: 'running', startedAt: t0, progress: 0 }],
+    stagePlan: 'declared',
+  });
+  parser.parseLine(emaTask, '@@RB {"stage":{"index":0,"progress":0.05}}', t0 + 100_000);
+  assert.equal(emaTask.stages[0].eta, 1900);
+  for (let i = 1; i <= 5; i++) {
+    parser.parseLine(
+      emaTask,
+      `@@RB {"stage":{"index":0,"progress":${0.05 + i * 0.05}}}`,
+      t0 + 100_000 + i * 5_000,
+    );
+  }
+  assert.ok(
+    emaTask.stages[0].eta >= 65 && emaTask.stages[0].eta < 110,
+    `expected EMA ETA near recent pace (~83s), got ${emaTask.stages[0].eta}`,
+  );
+
+  // Scenario C: Bursty pipe flush (dt = 10ms < 500ms) must not corrupt EMA rate or spike ETA to 1s
+  const burstTask = makeTask({
+    createdAt: t0,
+    startedAt: t0,
+    stages: [{ name: 'Train', status: 'running', startedAt: t0, progress: 0 }],
+    stagePlan: 'declared',
+  });
+  parser.parseLine(burstTask, '@@RB {"stage":{"index":0,"progress":0.1}}', t0 + 10_000);
+  assert.equal(burstTask.stages[0].eta, 90);
+  parser.parseLine(burstTask, '@@RB {"stage":{"index":0,"progress":0.15}}', t0 + 10_010);
+  assert.ok(
+    burstTask.stages[0].eta >= 80 && burstTask.stages[0].eta <= 90,
+    `expected burst flush to keep smooth EMA (~85s), got ${burstTask.stages[0].eta}`,
+  );
+
+  // Scenario D: Auto-estimated stage.eta is clamped to >= stage.sub.eta
+  const subTask = makeTask({
+    createdAt: t0,
+    startedAt: t0,
+    stages: [{ name: 'Train', status: 'running', startedAt: t0, progress: 0 }],
+    stagePlan: 'declared',
+  });
+  parser.parseLine(
+    subTask,
+    '@@RB {"stage":{"index":0,"progress":0.9,"sub":{"label":"Inner","progress":0.5,"eta":50}}}',
+    t0 + 10_000,
+  );
+  assert.equal(subTask.stages[0].eta, 50);
+  assert.equal(subTask.eta, 50);
+
+  // Scenario E: Multi-stage transfer Pack -> Upload 0% -> rclone ETA 1m32s
+  const xferTask = makeTask({
+    source: 'transfer',
+    createdAt: t0,
+    startedAt: t0,
+    stages: [],
+    stagePlan: 'declared',
+  });
+  parser.parseLine(
+    xferTask,
+    '@@RB {"stages":[{"name":"Pack","status":"running"},{"name":"Upload","status":"pending"},{"name":"Verify","status":"pending"}]}',
+    t0,
+  );
+  parser.parseLine(xferTask, '@@RB {"stage":{"index":0,"status":"done","dur":21}}', t0 + 21_000);
+  parser.parseLine(xferTask, '@@RB {"stage":{"index":1,"status":"running","progress":0}}', t0 + 22_000);
+  assert.equal(xferTask.eta, 0);
+
+  parser.parseLine(
+    xferTask,
+    'Transferred: 8.20 GiB / 12.80 GiB, 64%, 52.4 MiB/s, ETA 1m32s',
+    t0 + 30_000,
+  );
+  assert.equal(xferTask.stages[1].eta, 92);
+  assert.ok(xferTask.eta > 92, `expected multi-stage xfer task.eta > 92s, got ${xferTask.eta}`);
 });
