@@ -2,7 +2,7 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 import { loadTsModule } from './helper.mjs';
 
-const { LineTelemetryParser } = loadTsModule('src/shared/parser.ts');
+const { LineTelemetryParser, inferLogLevel, pushLogLine } = loadTsModule('src/shared/parser.ts');
 
 function makeTask(overrides = {}) {
   return {
@@ -617,4 +617,42 @@ test('strips ANSI color and OSC escape codes before watch/semantic matching and 
   assert.equal(semTask.stages[0].round?.cur, 2);
   assert.equal(semTask.stages[0].round?.total, 5);
   assert.equal(semTask.logs[0].text, 'Epoch 2/5 loss=0.250');
+});
+
+test('inferLogLevel ignores benign null/zero/metric fields while flagging real errors and assigning monotonic log seq', () => {
+  assert.equal(
+    inferLogLevel(
+      '[2026-12-13T02:41:36Z] Final run status: {"run_id": "smoke_driveapi_20261213_104251", "status": "success", "return_code": 0, "error": null, "elapsed_seconds": 132.35}',
+    ),
+    'ok',
+  );
+  assert.equal(inferLogLevel('{"status": "ok", "return_code": 0, "error": "", "warnings": 0}'), 'ok');
+  assert.equal(inferLogLevel('38 passed, 0 failed'), 'ok');
+  assert.equal(inferLogLevel('# fail 0'), 'info');
+  assert.equal(inferLogLevel('0 errors, 0 warnings, retry=0'), 'info');
+  assert.equal(inferLogLevel('Epoch 4/10 train_loss=0.21 test_error=0.05 error_rate=5.1%'), 'info');
+
+  assert.equal(inferLogLevel('{"status": "failed", "return_code": 1, "error": "CUDA OOM"}'), 'error');
+  assert.equal(inferLogLevel('Final status: {"return_code": 2}'), 'error');
+  assert.equal(inferLogLevel('RuntimeError: Connection was lost.'), 'error');
+  assert.equal(inferLogLevel('googleapi: Error 429: rateLimitExceeded'), 'error');
+  assert.equal(inferLogLevel('[ERROR] boom'), 'error');
+  assert.equal(inferLogLevel('ERROR: 0 bytes received from the device'), 'error');
+  assert.equal(inferLogLevel('ERROR: null pointer dereference'), 'error');
+  assert.equal(inferLogLevel('Validation error: unable to read split'), 'error');
+  assert.equal(inferLogLevel('Validation error: 404 while opening dataset'), 'error');
+  assert.equal(inferLogLevel('expected_exit_code=1 actual_exit_code=0'), 'info');
+  assert.equal(inferLogLevel('status="error_budget_ok"'), 'info');
+  assert.equal(inferLogLevel('status="error-budget-ok"'), 'info');
+  assert.equal(inferLogLevel('status="completed_pending"'), 'info');
+  assert.equal(inferLogLevel('[WARN] retrying upload'), 'warn');
+
+  const task = makeTask();
+  for (let i = 0; i < 510; i++) {
+    pushLogLine(task, 'info', `line ${i}`, 1000 + i);
+  }
+  assert.equal(task.logs.length, 500);
+  assert.equal(task.logs[0].seq, 11);
+  assert.equal(task.logs[task.logs.length - 1].seq, 510);
+  assert.equal(task.logSeq, 510);
 });

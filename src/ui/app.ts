@@ -167,6 +167,7 @@ interface UiState {
   sessionOpen: boolean;
   logFilter: string;
   autoScroll: boolean;
+  autoScrollLockedOff: boolean;
   settingsOpen: boolean;
   settings: RunBoardSettings;
   storage: StorageStats;
@@ -189,6 +190,7 @@ const state: UiState = {
   sessionOpen: false,
   logFilter: '',
   autoScroll: true,
+  autoScrollLockedOff: false,
   settingsOpen: false,
   settings: structuredClone(DEFAULT_SETTINGS),
   storage: { totalKB: 0, taskCount: 0, logsKB: 0, stagesKB: 0, metaKB: 0, doneUnpinnedCount: 0 },
@@ -748,14 +750,58 @@ function getFilteredLogs(t: TaskRecord) {
   return q ? logs.filter((l) => l.text.toLowerCase().includes(q)) : logs;
 }
 
+type KeyedLogLine = TaskRecord['logs'][number] & { _uiKey?: string };
+let nextLegacyLogId = 1;
+
+function reconcileTaskLogKeys(tasks: TaskRecord[], prevById: Map<string, KeyedLogLine[]>): void {
+  for (const t of tasks) {
+    const logs = (t.logs || []) as KeyedLogLine[];
+    if (!logs.length) continue;
+    const prev = prevById.get(t.id) || [];
+    let overlapStart = -1;
+    if (prev.length) {
+      for (let i = 0; i < prev.length; i++) {
+        const len = Math.min(prev.length - i, logs.length);
+        let ok = true;
+        for (let k = 0; k < len; k++) {
+          const a = prev[i + k];
+          const b = logs[k];
+          if (a.seq !== b.seq || a.ts !== b.ts || a.level !== b.level || a.text !== b.text) {
+            ok = false;
+            break;
+          }
+        }
+        if (ok) {
+          overlapStart = i;
+          break;
+        }
+      }
+    }
+    const matchedLen = overlapStart >= 0 ? Math.min(prev.length - overlapStart, logs.length) : 0;
+    for (let k = 0; k < logs.length; k++) {
+      const l = logs[k];
+      if (l.seq != null) {
+        l._uiKey = `ln-${l.seq}`;
+      } else if (k < matchedLen && prev[overlapStart + k]._uiKey) {
+        l._uiKey = prev[overlapStart + k]._uiKey;
+      } else {
+        l._uiKey = `ln-legacy-${nextLegacyLogId++}`;
+      }
+    }
+  }
+}
+
 function renderLogs(t: TaskRecord): string {
   const allLogs = t.logs || [];
-  const logs = getFilteredLogs(t);
+  const logs = getFilteredLogs(t) as KeyedLogLine[];
   const q = state.logFilter.trim();
   const kb = allLogs.reduce((s, l) => s + l.text.length + 12, 0) / 1024;
   const lines = logs.length
     ? logs
-        .map((l) => `<div class="ln lv-${l.level}"><span class="ln-t">${fmtClock(l.ts)}</span><span class="ln-x">${highlightText(l.text, q)}</span></div>`)
+        .map(
+          (l, idx) =>
+            `<div class="ln lv-${l.level}" data-key="${l.seq != null ? `ln-${l.seq}` : l._uiKey || `ln-legacy-${l.ts}-${idx}`}"><span class="ln-t">${fmtClock(l.ts)}</span><span class="ln-x">${highlightText(l.text, q)}</span></div>`,
+        )
         .join('')
     : `<div class="log-empty">${q ? `没有包含「${esc(q)}」的日志行` : '暂无日志输出'}</div>`;
   return `<section class="d-sec" data-key="sec-log">
@@ -842,7 +888,7 @@ function renderSettings(): string {
           </div>
         </div>
       </div>
-      <div class="dr-foot"><span>设置自动保存于本地</span><span class="mono">run-board v0.1.9</span></div>
+      <div class="dr-foot"><span>设置自动保存于本地</span><span class="mono">run-board v0.1.13</span></div>
     </aside>
   </div>`;
 }
@@ -939,18 +985,88 @@ function patch(el: HTMLElement, html: string): void {
 
 const appEl = document.getElementById('app') as HTMLElement;
 let programmaticScroll = false;
+let programmaticScrollSeq = 0;
+let lastLogScrollTop = 0;
+
+function markProgrammaticScroll(log: HTMLElement): void {
+  programmaticScroll = true;
+  lastLogScrollTop = log.scrollTop;
+  const seq = ++programmaticScrollSeq;
+  requestAnimationFrame(() => {
+    requestAnimationFrame(() => {
+      if (seq === programmaticScrollSeq) programmaticScroll = false;
+    });
+  });
+}
 
 function render(): void {
+  let prevLogKey = '';
+  let prevScrollTop = 0;
+  const anchors: { key: string; relTop: number }[] = [];
+
+  if (!state.autoScroll) {
+    const prevLog = appEl.querySelector('.log') as HTMLElement | null;
+    if (prevLog) {
+      prevLogKey = prevLog.dataset.key || '';
+      prevScrollTop = prevLog.scrollTop;
+      const boxRect = prevLog.getBoundingClientRect();
+      for (const child of Array.from(prevLog.children)) {
+        if (child instanceof HTMLElement && child.classList.contains('ln') && child.dataset.key) {
+          const rect = child.getBoundingClientRect();
+          if (rect.bottom > boxRect.top + 1) {
+            anchors.push({ key: child.dataset.key, relTop: rect.top - boxRect.top });
+            if (rect.top >= boxRect.bottom - 1) break;
+          }
+        }
+      }
+    }
+  }
+
   appEl.dataset.layout = state.layout;
   appEl.dataset.view = state.view;
   patch(appEl, renderApp());
-  const log = appEl.querySelector('.log');
-  if (log && state.autoScroll && log.scrollTop + log.clientHeight < log.scrollHeight - 2) {
-    programmaticScroll = true;
-    log.scrollTop = log.scrollHeight;
-    requestAnimationFrame(() => {
-      programmaticScroll = false;
-    });
+  const log = appEl.querySelector('.log') as HTMLElement | null;
+  if (log && state.autoScroll) {
+    if (log.scrollTop + log.clientHeight < log.scrollHeight - 2) {
+      log.scrollTop = log.scrollHeight;
+      markProgrammaticScroll(log);
+    } else {
+      lastLogScrollTop = log.scrollTop;
+    }
+  } else if (log && !state.autoScroll && prevLogKey && log.dataset.key === prevLogKey) {
+    if (anchors.length) {
+      const childByKey = new Map<string, HTMLElement>();
+      for (const c of Array.from(log.children)) {
+        if (c instanceof HTMLElement && c.dataset.key) {
+          childByKey.set(c.dataset.key, c);
+        }
+      }
+      let matched: { el: HTMLElement; relTop: number } | null = null;
+      for (const a of anchors) {
+        const el = childByKey.get(a.key);
+        if (el) {
+          matched = { el, relTop: a.relTop };
+          break;
+        }
+      }
+      if (matched) {
+        const afterRelTop = matched.el.getBoundingClientRect().top - log.getBoundingClientRect().top;
+        const delta = afterRelTop - matched.relTop;
+        if (Math.abs(delta) >= 0.5) {
+          log.scrollTop += delta;
+          markProgrammaticScroll(log);
+        } else {
+          lastLogScrollTop = log.scrollTop;
+        }
+      } else if (prevScrollTop > 0) {
+        log.scrollTop = 0;
+        markProgrammaticScroll(log);
+      }
+    } else {
+      lastLogScrollTop = log.scrollTop;
+    }
+  } else if (log) {
+    lastLogScrollTop = log.scrollTop;
   }
   if (state.restoreListScroll) {
     const pl = appEl.querySelector('.pane-list');
@@ -962,7 +1078,7 @@ function render(): void {
 /* =====================================================================
    MCP APP CLIENT & DATA SYNC
    ===================================================================== */
-const app = new App({ name: 'Run Board', version: '0.1.9' });
+const app = new App({ name: 'Run Board', version: '0.1.13' });
 let isFetching = false;
 let pollTimer: number | null = null;
 let fetchingLogId: string | null = null;
@@ -992,7 +1108,12 @@ function fetchTaskLogs(id: string): void {
     .then((res) => {
       if (res?.task) {
         const idx = state.tasks.findIndex((x) => x.id === id);
-        if (idx >= 0) state.tasks[idx] = res.task;
+        if (idx >= 0) {
+          const prevMap = new Map<string, KeyedLogLine[]>();
+          if (state.tasks[idx].logs?.length) prevMap.set(id, state.tasks[idx].logs as KeyedLogLine[]);
+          reconcileTaskLogKeys([res.task], prevMap);
+          state.tasks[idx] = res.task;
+        }
         render();
       }
     })
@@ -1006,32 +1127,38 @@ async function refreshState(): Promise<void> {
   isFetching = true;
   let ok = false;
   try {
+    const requestedSelectedId = state.selectedId || undefined;
     const data = await callTool<{
       tasks: TaskRecord[];
       settings: RunBoardSettings;
       storage: StorageStats;
     }>('rb_get_state', {
-      selectedTaskId: state.selectedId || undefined,
+      selectedTaskId: requestedSelectedId,
     });
     if (data) {
       ok = true;
-      const existingLogsById = new Map<string, TaskRecord['logs']>();
+      const existingLogsById = new Map<string, KeyedLogLine[]>();
       for (const old of state.tasks) {
-        if (old.logs?.length) existingLogsById.set(old.id, old.logs);
+        if (old.logs?.length) existingLogsById.set(old.id, old.logs as KeyedLogLine[]);
       }
       state.tasks = (data.tasks || []).map((t) => {
-        if ((!t.logs || !t.logs.length) && existingLogsById.has(t.id) && t.id !== state.selectedId) {
+        if ((!t.logs || !t.logs.length) && existingLogsById.has(t.id)) {
           return { ...t, logs: existingLogsById.get(t.id)! };
         }
         return t;
       });
+      reconcileTaskLogKeys(state.tasks, existingLogsById);
       if (data.settings) state.settings = data.settings;
       if (data.storage) state.storage = data.storage;
       state.lastSyncTs = Date.now();
       state.loading = false;
       render();
       const sel = getTask(state.selectedId);
-      if (sel && (!sel.logs || !sel.logs.length) && (sel.logCount || 0) > 0) {
+      const needsDetail =
+        sel &&
+        ((!sel.logs || !sel.logs.length) || sel.id !== requestedSelectedId) &&
+        (sel.logCount || sel.logs?.length || 0) > 0;
+      if (needsDetail && sel) {
         fetchTaskLogs(sel.id);
       }
     }
@@ -1070,6 +1197,8 @@ function openTask(id: string): void {
     state.sessionOpen = false;
     state.logFilter = '';
     state.autoScroll = true;
+    state.autoScrollLockedOff = false;
+    lastLogScrollTop = 0;
   }
   state.selectedId = id;
   const t = getTask(id);
@@ -1249,6 +1378,7 @@ const ACTIONS: Record<string, (el: HTMLElement, e: Event) => boolean | void> = {
   },
   'toggle-autoscroll': () => {
     state.autoScroll = !state.autoScroll;
+    state.autoScrollLockedOff = !state.autoScroll;
   },
   'clear-log-filter': () => {
     state.logFilter = '';
@@ -1310,12 +1440,19 @@ appEl.addEventListener(
   'scroll',
   (e) => {
     const el = e.target;
-    if (!(el instanceof HTMLElement) || !el.classList.contains('log') || programmaticScroll) return;
+    if (!(el instanceof HTMLElement) || !el.classList.contains('log')) return;
+    if (programmaticScroll) {
+      lastLogScrollTop = el.scrollTop;
+      return;
+    }
+    const prevTop = lastLogScrollTop;
+    lastLogScrollTop = el.scrollTop;
     const atBottom = el.scrollHeight - el.scrollTop - el.clientHeight < 8;
-    if (!atBottom && state.autoScroll) {
+    if (!atBottom && state.autoScroll && el.scrollTop < prevTop) {
       state.autoScroll = false;
+      state.autoScrollLockedOff = false;
       render();
-    } else if (atBottom && !state.autoScroll) {
+    } else if (atBottom && !state.autoScroll && !state.autoScrollLockedOff && el.scrollTop > prevTop) {
       state.autoScroll = true;
       render();
     }

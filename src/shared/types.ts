@@ -123,6 +123,7 @@ export interface TaskHighlight {
 }
 
 export interface TaskLogLine {
+  seq?: number;
   ts: number;
   level: LogLevel;
   text: string;
@@ -167,6 +168,7 @@ export interface TaskRecord {
   kpis: TaskKpi[];
   highlights: TaskHighlight[];
   logs: TaskLogLine[];
+  logSeq?: number;
   logCount?: number;
   logKB?: number;
   error?: TaskError | null;

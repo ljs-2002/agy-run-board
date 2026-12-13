@@ -43,7 +43,9 @@ export function stripAnsi(s: string): string {
 export function pushLogLine(task: TaskRecord, level: LogLevel, text: string, ts = Date.now()): void {
   const clean = stripAnsi(text).replace(/\r$/, '');
   if (!clean && task.logs.length > 0 && task.logs[task.logs.length - 1].text === '') return;
-  task.logs.push({ ts, level, text: clean });
+  const nextSeq = (task.logSeq ?? task.logs.length) + 1;
+  task.logSeq = nextSeq;
+  task.logs.push({ seq: nextSeq, ts, level, text: clean });
   if (task.logs.length > LOG_CAP) {
     task.logs.splice(0, task.logs.length - LOG_CAP);
   }
@@ -82,19 +84,39 @@ export function normalizeProgress(val: unknown): number | null {
   return Math.min(1, Math.max(0, norm));
 }
 
+const BENIGN_KV_RE =
+  /(?:^|[\s,{(\[])["']?(?:errors?|error_msg|error_message|err|exceptions?|failed|failures?|fatal|warnings?|warns?|retries?|retry)["']?\s*[:=]\s*(?:(?:null|none|false|0(?:\.0+)?|""|''|\[\]|\{\})(?=$|[,;}\])]|\s+(?=$|[,;}\])]|["']?[a-z_][a-z0-9_]*["']?\s*[:=])))/gi;
+const BENIGN_COUNT_ZERO_RE =
+  /\b(?:0|no|zero)\s+(?:errors?|failures?|failed|exceptions?|fatals?|warnings?|retries)\b|(?:^|[\s,{(\[#])(?:errors?|failures?|failed|fail|warnings?|retries)\s*(?:[:=]\s*0|\s+0)(?=$|[,;}\])]|\s+(?=$|[,;}\])]|["']?(?:errors?|warnings?|failures?|failed|retries?|passed|ok|success)\b))/gi;
+const BENIGN_METRIC_RE =
+  /\b(?:test|train|training|val|validation|eval|evaluation|mean|squared|absolute|relative|standard|std|l1|l2|rms|rmse|mae|mse|prediction|classification|top\d?|generalization|approx(?:imation)?|reconstruction)(?:(?:_|-)+|\s+)errors?(?=\s*[:=]\s*[+-]?\d+(?:\.\d+)?%?(?=$|[,;)\]}]|(?:\s+(?=$|[,;)\]}]|[a-z_][a-z0-9_]*\s*[:=]))))|\berror[_\s-]+(?:rate|bar|bars|bound|metric|margin|norm)\b/gi;
+const STATUS_KV_ANY_RE =
+  /(?:^|[\s,{(\[])["']?status["']?\s*[:=]\s*(?:"[^"]*"|'[^']*'|[A-Za-z0-9_.-]+)(?=$|[\s,}\])])/gi;
+const NONZERO_EXIT_RE =
+  /(?:^|[\s,{(\[])["']?(?:return_code|returncode|exit_code|exitcode)["']?\s*[:=]\s*-?[1-9]\d*(?=$|[\s,}\])])|(?:^|[\s,{(\[])["']?status["']?\s*[:=]\s*(?:"(?:failed|error|crashed|aborted)"|'(?:failed|error|crashed|aborted)'|(?:failed|error|crashed|aborted)(?=$|[\s,}\])]))/i;
+const OK_STATUS_KV_RE =
+  /(?:^|[\s,{(\[])["']?status["']?\s*[:=]\s*(?:"(?:success|ok|passed|completed)"|'(?:success|ok|passed|completed)'|(?:success|ok|passed|completed)(?=$|[\s,}\])]))/i;
+
 export function inferLogLevel(line: string): LogLevel {
-  const lower = line.toLowerCase();
+  const sanitized = line
+    .replace(BENIGN_KV_RE, ' ')
+    .replace(BENIGN_COUNT_ZERO_RE, ' ')
+    .replace(BENIGN_METRIC_RE, ' ')
+    .replace(STATUS_KV_ANY_RE, ' ');
+  const lower = sanitized.toLowerCase();
   if (
+    NONZERO_EXIT_RE.test(line) ||
     /\b(error|exception|traceback|fatal|failed|critical)\b/.test(lower) ||
-    /\[error\]|\[critical\]|keyerror:|valueerror:|runtimeerror:|cuda error|out of memory/i.test(line)
+    /\[error\]|\[critical\]|keyerror:|valueerror:|runtimeerror:|cuda error|out of memory/i.test(sanitized)
   ) {
     return 'error';
   }
-  if (/\b(warn|warning|retry|reconnecting)\b/.test(lower) || /\[warn\]|\[recovery\]/i.test(line)) {
+  if (/\b(warn|warning|retry|reconnecting)\b/.test(lower) || /\[warn\]|\[recovery\]/i.test(sanitized)) {
     return 'warn';
   }
   if (
-    /^\s*(✓|✔)|\[ok\]|succeeded|completed|new best|uploaded|verified|passed/i.test(line)
+    /^\s*(✓|✔)|\[ok\]|succeeded|completed|new best|uploaded|verified|passed/i.test(sanitized) ||
+    OK_STATUS_KV_RE.test(line)
   ) {
     return 'ok';
   }
