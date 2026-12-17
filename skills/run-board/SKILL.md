@@ -65,6 +65,7 @@ For all long-running tasks (`>10s` or async), always enable pipe-friendly progre
     ```
   - **In-script upfront JSON declaration**: Print `@@RB {"stages": [{"name": "...", "status": "pending"}, ...]}` listing **all** planned stages at startup before entering stage 0.
 - **Explicit stage transitions**: Upon entering each stage, **MUST** emit `status: "running"` (e.g. `@@RB {"stage": {"index": i, "status": "running", ...}}`), and emit `status: "done"` (or `"failed"`) when finishing it. Never append ad-hoc `done` stages without an upfront plan, which leaves remaining stages invisible to the user.
+- **Single-owner stage hierarchy**: Only one layer may own top-level stages on a card. When an outer wrapper declares `--stages` (or `rb.cjs init --stages ...`), inner scripts MUST report nested progress via `stage.sub` or `--watch-log ... --watch-target sub` instead of emitting separate top-level `@@RB stage` names; conversely, if the inner script manages its own full `@@RB {"stages": [...]}`, omit `--stages` on the outer `rb.cjs run` call.
 - *(Unmodified third-party commands captured automatically by the hook, such as raw `rclone` or `colab exec`, still fall back silently to auto-observed mode.)*
 
 ### Parallel Multi-Worker Example

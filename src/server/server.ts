@@ -54,7 +54,7 @@ function summarizeTaskForList(task: TaskRecord, includeLogs: boolean): TaskRecor
 export function createRunBoardServer(store: RunBoardStore, pluginRoot: string): McpServer {
   const server = new McpServer({
     name: 'run-board',
-    version: '0.1.14',
+    version: '0.1.15',
   });
 
   // 1. UI HTML resource
@@ -264,7 +264,7 @@ export function createRunBoardServer(store: RunBoardStore, pluginRoot: string): 
     'rb_clean_done',
     {
       title: 'Clean Completed Tasks',
-      description: 'Delete all unpinned completed tasks and return them for undo.',
+      description: 'Delete all unpinned finished (completed and failed) tasks and return them for undo.',
       inputSchema: {},
       _meta: APP_ONLY_META,
     },

@@ -793,3 +793,61 @@ test('uses tqdm-style EMA recent-speed estimation across fast setup, cold-start 
   assert.equal(xferTask.stages[1].eta, 92);
   assert.ok(xferTask.eta > 92, `expected multi-stage xfer task.eta > 92s, got ${xferTask.eta}`);
 });
+
+test('folds undeclared inner named stages into active declared parent stage sub and children without duplicate running stages', () => {
+  const parser = new LineTelemetryParser();
+  const t0 = 1_000_000;
+  const task = makeTask({
+    createdAt: t0,
+    startedAt: t0,
+    stages: [],
+    stagePlan: 'declared',
+  });
+
+  parser.parseLine(
+    task,
+    '@@RB {"stages":[{"name":"Exp1","status":"done","dur":120},{"name":"Exp4_ARES_Swallow","status":"running"},{"name":"Exp5","status":"pending"}]}',
+    t0,
+  );
+
+  // Inner script emits its own named stage while Exp4_ARES_Swallow is running
+  parser.parseLine(
+    task,
+    '@@RB {"stage":{"name":"ARES/openworld","status":"running","round":{"cur":364,"total":1038,"unit":"Batch"},"progress":0.35,"metric":"D s0[day30] 364/1038B acc=89.4%"}}',
+    t0 + 10_000,
+  );
+  assert.equal(task.stages.length, 3, 'must not append duplicate top-level stage');
+  assert.equal(
+    task.stages.filter((s) => s.status === 'running').length,
+    1,
+    'only one top-level stage should be running',
+  );
+  assert.equal(task.stages[1].sub?.label, 'ARES/openworld');
+  assert.equal(task.stages[1].sub?.progress, 0.35);
+  assert.equal(task.stages[1].sub?.round?.cur, 364);
+  assert.equal(task.stages[1].metric, 'D s0[day30] 364/1038B acc=89.4%');
+  assert.deepEqual(task.stages[1].children, [
+    {
+      label: 'ARES/openworld',
+      status: 'running',
+      meta: 'D s0[day30] 364/1038B acc=89.4%',
+      progress: 0.35,
+    },
+  ]);
+
+  // Inner child stage finishes -> child marked done, sub cleared, parent remains running
+  parser.parseLine(
+    task,
+    '@@RB {"stage":{"name":"ARES/openworld","status":"done","metric":"OW_F1=72.47%"}}',
+    t0 + 20_000,
+  );
+  assert.equal(task.stages.length, 3);
+  assert.equal(task.stages[1].status, 'running');
+  assert.equal(task.stages[1].sub, undefined);
+  assert.equal(task.stages[1].children?.[0].status, 'done');
+  assert.equal(task.stages[1].children?.[0].meta, 'OW_F1=72.47%');
+
+  // Finishing parent stage explicitly completes it
+  parser.parseLine(task, '@@RB {"stage":{"index":1,"status":"done"}}', t0 + 25_000);
+  assert.equal(task.stages[1].status, 'done');
+});

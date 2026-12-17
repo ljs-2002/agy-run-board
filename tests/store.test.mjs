@@ -82,7 +82,7 @@ test('prunes old and excess finished tasks while preserving pinned and running t
   }
 });
 
-test('reconciles dead pid running tasks and supports cleanDone/restore', () => {
+test('reconciles dead pid running tasks and cleanDone removes all unpinned finished (done + failed) tasks', () => {
   const dir = makeTempDir('rb-reconcile-');
   try {
     const store = new RunBoardStore(dir);
@@ -95,18 +95,26 @@ test('reconciles dead pid running tasks and supports cleanDone/restore', () => {
     );
     store.saveTask(mkTask('done_1', 'done', now));
     store.saveTask(mkTask('done_pin', 'done', now, { pinned: true }));
+    store.saveTask(mkTask('failed_pin', 'failed', now, { pinned: true }));
+    store.saveTask(mkTask('active_job', 'running', now, { pid: process.pid }));
 
     store.reconcileStaleTasks(now);
     const dead = store.getTask('dead_job');
     assert.equal(dead.status, 'failed');
     assert.equal(dead.stages[0].status, 'failed');
 
+    const stats = store.computeStorageStats();
+    assert.equal(stats.doneUnpinnedCount, 2);
+
     const deleted = store.cleanDone();
-    assert.equal(deleted.length, 1);
-    assert.equal(deleted[0].id, 'done_1');
+    assert.equal(deleted.length, 2);
+    assert.deepEqual(deleted.map((t) => t.id).sort(), ['dead_job', 'done_1']);
     assert.ok(store.getTask('done_pin'));
+    assert.ok(store.getTask('failed_pin'));
+    assert.ok(store.getTask('active_job'));
 
     store.restoreTasks(deleted);
+    assert.ok(store.getTask('dead_job'));
     assert.ok(store.getTask('done_1'));
   } finally {
     fs.rmSync(dir, { recursive: true, force: true });

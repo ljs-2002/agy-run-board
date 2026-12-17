@@ -460,7 +460,7 @@ export class RunBoardStore {
     const tasks = this.listTasks();
     const deleted: TaskRecord[] = [];
     for (const t of tasks) {
-      if (t.status === 'done' && !t.pinned) {
+      if ((t.status === 'done' || t.status === 'failed') && !t.pinned) {
         this.deleteTask(t.id);
         deleted.push(t);
       }
@@ -475,7 +475,7 @@ export class RunBoardStore {
     let metaBytes = 0;
     let doneUnpinnedCount = 0;
     for (const t of list) {
-      if (t.status === 'done' && !t.pinned) doneUnpinnedCount++;
+      if ((t.status === 'done' || t.status === 'failed') && !t.pinned) doneUnpinnedCount++;
       logsBytes += Buffer.byteLength(JSON.stringify(t.logs || []), 'utf8');
       stagesBytes += Buffer.byteLength(JSON.stringify(t.stages || []), 'utf8');
       metaBytes +=

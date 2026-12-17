@@ -547,38 +547,55 @@ export function applyRbPayload(
   if (rawObj.stage && typeof rawObj.stage === 'object') {
     const stIn = rawObj.stage as Record<string, unknown>;
     let target: TaskStage | undefined;
+    let foldedIntoParent = false;
     if (typeof stIn.index === 'number') {
       if (Number.isInteger(stIn.index) && stIn.index >= 0 && task.stages[stIn.index]) {
         target = task.stages[stIn.index];
       } else if (typeof stIn.name === 'string' && stIn.name.trim()) {
         target = task.stages.find((s) => s.name === stIn.name || s.short === stIn.name);
         if (!target) {
-          target = normalizeStageInput(stIn, now);
-          task.stages.push(target);
+          const runningParent =
+            task.stagePlan === 'declared' ? task.stages.find((s) => s.status === 'running') : undefined;
+          if (runningParent) {
+            foldNestedStage(runningParent, stIn, now);
+            foldedIntoParent = true;
+            if (rawObj.progress === undefined) recalcTaskProgress(task, now);
+          } else {
+            target = normalizeStageInput(stIn, now);
+            task.stages.push(target);
+          }
         }
       }
     } else if (typeof stIn.name === 'string' && stIn.name.trim()) {
       target = task.stages.find((s) => s.name === stIn.name || s.short === stIn.name);
       if (!target) {
-        if (stIn.status === 'running' && task.stagePlan !== 'declared') {
-          for (const prev of task.stages) {
-            if (prev.status === 'running') {
-              if (prev.startedAt && prev.dur == null) {
-                prev.dur = Math.max(1, Math.round((now - prev.startedAt) / 1000));
+        const runningParent =
+          task.stagePlan === 'declared' ? task.stages.find((s) => s.status === 'running') : undefined;
+        if (runningParent) {
+          foldNestedStage(runningParent, stIn, now);
+          foldedIntoParent = true;
+          if (rawObj.progress === undefined) recalcTaskProgress(task, now);
+        } else {
+          if (stIn.status === 'running' && task.stagePlan !== 'declared') {
+            for (const prev of task.stages) {
+              if (prev.status === 'running') {
+                if (prev.startedAt && prev.dur == null) {
+                  prev.dur = Math.max(1, Math.round((now - prev.startedAt) / 1000));
+                }
+                prev.status = 'done';
+                prev.progress = 1;
+                prev.eta = 0;
               }
-              prev.status = 'done';
-              prev.progress = 1;
-              prev.eta = 0;
             }
           }
+          target = normalizeStageInput(stIn, now);
+          task.stages.push(target);
         }
-        target = normalizeStageInput(stIn, now);
-        task.stages.push(target);
       }
     } else {
       target = activeStage(task);
     }
-    if (target) {
+    if (target && !foldedIntoParent) {
       mergeStagePatch(target, stIn, now);
       if (rawObj.progress === undefined) recalcTaskProgress(task, now);
     }
@@ -768,6 +785,84 @@ function estimateEtaSec(
   return Math.max(1, Math.round((elapsedS * (1 - progress)) / progress));
 }
 
+function foldNestedStage(parent: TaskStage, stIn: Record<string, unknown>, now: number): void {
+  const childName = String(stIn.name || '').trim();
+  if (!childName) return;
+  const childStatus: StageStatus = VALID_STAGE_STATUSES.has(stIn.status as StageStatus)
+    ? (stIn.status as StageStatus)
+    : 'running';
+
+  let childProgress: number | null | undefined;
+  if (stIn.progress !== undefined) {
+    childProgress = normalizeProgress(stIn.progress);
+  } else if (stIn.round && typeof stIn.round === 'object') {
+    const r = stIn.round as Record<string, unknown>;
+    const total = Number(r.total);
+    if (Number.isFinite(total) && total > 0) {
+      childProgress = clamp01((Number(r.cur) || 0) / total);
+    }
+  }
+
+  if (!Array.isArray(parent.children)) {
+    parent.children = [];
+    parent.childMode = 'list';
+  }
+  if (childStatus === 'running') {
+    for (const c of parent.children) {
+      if (c.label !== childName && c.status === 'running') {
+        c.status = 'done';
+        c.progress = null;
+      }
+    }
+  }
+
+  const existing = parent.children.find((c) => c.label === childName);
+  const meta =
+    typeof stIn.metric === 'string' && stIn.metric.trim() ? stIn.metric.trim() : existing?.meta;
+  if (existing) {
+    existing.status = childStatus;
+    existing.meta = meta;
+    existing.progress =
+      childStatus === 'running' ? (childProgress !== undefined ? childProgress : existing.progress ?? null) : null;
+  } else {
+    parent.children.push({
+      label: childName,
+      status: childStatus,
+      meta,
+      progress: childStatus === 'running' ? (childProgress ?? null) : null,
+    });
+  }
+
+  if (childStatus === 'running') {
+    let subInput: Record<string, unknown>;
+    if (stIn.sub && typeof stIn.sub === 'object') {
+      const innerSub = stIn.sub as Record<string, unknown>;
+      const innerLabel = typeof innerSub.label === 'string' ? innerSub.label.trim() : '';
+      subInput = {
+        ...innerSub,
+        label: innerLabel && innerLabel !== childName ? `${childName} · ${innerLabel}` : childName,
+      };
+    } else {
+      subInput = {
+        label: childName,
+        ...(stIn.round ? { round: stIn.round } : {}),
+        ...(stIn.progress !== undefined ? { progress: stIn.progress } : {}),
+        ...(typeof stIn.eta === 'number' ? { eta: stIn.eta } : {}),
+      };
+    }
+    parent.sub = parseStageSub(subInput, parent.sub, now);
+    if (typeof stIn.metric === 'string' && stIn.metric.trim()) {
+      parent.metric = stIn.metric.trim();
+    }
+    parent.progressUpdatedAt = now;
+  } else if (
+    parent.sub?.label &&
+    (parent.sub.label === childName || parent.sub.label.startsWith(`${childName} · `))
+  ) {
+    parent.sub = undefined;
+  }
+}
+
 function parseStageSub(raw: unknown, prev: StageSubProgress | null | undefined, now: number): StageSubProgress | null {
   if (raw === null) return null;
   if (!raw || typeof raw !== 'object') return prev ?? null;
@@ -781,19 +876,26 @@ function parseStageSub(raw: unknown, prev: StageSubProgress | null | undefined, 
       unit: String(r.unit || 'Epoch'),
     };
   }
-  const sameLoop =
-    prev &&
-    round &&
-    prev.round &&
-    prev.round.unit.toLowerCase() === round.unit.toLowerCase() &&
-    round.cur >= prev.round.cur;
-  const startedAt = sameLoop && prev?.startedAt ? prev.startedAt : now;
+  const nextLabel = typeof s.label === 'string' ? s.label : undefined;
+  const labelMismatch = Boolean(nextLabel && prev?.label && nextLabel !== prev.label);
   const progress =
     s.progress !== undefined
       ? normalizeProgress(s.progress)
       : round && round.total > 0
         ? clamp01(round.cur / round.total)
-        : prev?.progress ?? null;
+        : labelMismatch
+          ? null
+          : prev?.progress ?? null;
+  const sameLoop =
+    Boolean(prev) &&
+    !labelMismatch &&
+    (round && prev?.round
+      ? prev.round.unit.toLowerCase() === round.unit.toLowerCase() && round.cur >= prev.round.cur
+      : !round &&
+        !prev?.round &&
+        Boolean(nextLabel && prev?.label === nextLabel) &&
+        (progress == null || progress >= (prev?.progress ?? 0)));
+  const startedAt = sameLoop && prev?.startedAt ? prev.startedAt : now;
   const { rate, eta: emaEta } = updateRateAndEstimateEta(
     sameLoop ? prev?.rate : undefined,
     progress,
@@ -804,12 +906,12 @@ function parseStageSub(raw: unknown, prev: StageSubProgress | null | undefined, 
   const eta =
     typeof s.eta === 'number' && Number.isFinite(s.eta) ? Math.max(0, Math.round(s.eta)) : emaEta;
   return {
-    label: typeof s.label === 'string' ? s.label : undefined,
+    label: nextLabel,
     round,
     progress,
     eta,
     startedAt,
-    progressUpdatedAt: progress != null ? now : prev?.progressUpdatedAt,
+    progressUpdatedAt: progress != null ? now : labelMismatch ? undefined : prev?.progressUpdatedAt,
     rate,
   };
 }
@@ -1188,6 +1290,14 @@ function mergeStagePatch(target: TaskStage, patch: Record<string, unknown>, now:
       target.progress = 1;
       target.eta = 0;
       target.sub = undefined;
+      if (Array.isArray(target.children)) {
+        for (const c of target.children) {
+          if (c.status === 'running') {
+            c.status = 'done';
+            c.progress = null;
+          }
+        }
+      }
     }
   }
   if (target.status === 'running' && target.startedAt == null) {

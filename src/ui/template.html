@@ -376,7 +376,7 @@ code, pre { font-family: var(--mono); }
 .kpi .d { font-family: var(--mono); font-size: 10.5px; color: var(--text3); margin-top: 1px; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
 .kpi.t-success .d, .kpi.t-warning .d, .kpi.t-danger .d { color: var(--tone); }
 .kpi.t-danger .v { color: var(--danger); }
-.hl { list-style: none; margin: 0; padding: 0; border: 1px solid var(--border2); border-radius: 8px; overflow: hidden; }
+.hl { list-style: none; margin: 0; padding: 0; border: 1px solid var(--border2); border-radius: 8px; max-height: 220px; overflow-y: auto; overflow-x: hidden; overflow-anchor: none; }
 .hl li { display: grid; grid-template-columns: auto auto minmax(0, 1fr); gap: 8px; align-items: baseline; padding: 7px 10px; border-bottom: 1px solid var(--border2); font-size: 11.5px; }
 .hl li:last-child { border-bottom: 0; }
 .hl .tm { font-family: var(--mono); font-size: 10.5px; color: var(--text3); font-variant-numeric: tabular-nums; }

@@ -343,7 +343,7 @@ function renderTopbar(): string {
       ${nRe ? `<span class="count-badge t-warning"><span class="dot blink"></span><b>${nRe}</b> 重连</span>` : ''}
     </div>
     <div class="top-actions">
-      <button class="icon-btn" data-action="clean-done" title="清理已完成（保留置顶）" aria-label="清理已完成">${icon('eraser', 15)}</button>
+      <button class="icon-btn" data-action="clean-done" title="清理已结束（已完成 / 失败，保留置顶）" aria-label="清理已结束">${icon('eraser', 15)}</button>
       <button class="icon-btn" data-action="open-settings" title="设置" aria-label="设置">${icon('settings', 15)}</button>
     </div>
   </div>`;
@@ -717,9 +717,9 @@ function renderOutputs(t: TaskRecord): string {
         )
         .join('')}</div>`
     : '';
-  const hlHtml = hls.length
-    ? `<ul class="hl">${hls
-        .slice(0, 8)
+  const ordered = hls.slice().reverse();
+  const hlHtml = ordered.length
+    ? `<ul class="hl" data-key="hl-${t.id}">${ordered
         .map(
           (h, idx) => `<li data-key="hl-${h.ts}-${h.tag}-${idx}" class="${Date.now() - h.ts < 2500 ? 'new' : ''}">
       <span class="tm">${fmtClock(h.ts)}</span><span class="tg t-${TAG_TONE[h.tag] || 'neutral'}">${esc(h.tag)}</span><span class="tx">${esc(h.text)}</span></li>`,
@@ -838,7 +838,9 @@ function renderSettings(): string {
   const st = state.storage;
   const totalKB = st.totalKB || state.tasks.reduce((a, t) => a + (t.storageKB || 1), 0);
   const taskCount = st.taskCount || state.tasks.length;
-  const doneN = st.doneUnpinnedCount ?? state.tasks.filter((t) => t.status === 'done' && !t.pinned).length;
+  const doneN =
+    st.doneUnpinnedCount ??
+    state.tasks.filter((t) => (t.status === 'done' || t.status === 'failed') && !t.pinned).length;
   const sum = Math.max(0.1, st.logsKB + st.stagesKB + st.metaKB);
   const pLogs = Math.round((st.logsKB / sum) * 100);
   const pStages = Math.round((st.stagesKB / sum) * 100);
@@ -870,7 +872,7 @@ function renderSettings(): string {
               <div class="usage-h">${icon('database', 14)}<span>当前占用 <b>${fmtKB(totalKB)}</b> · <b>${taskCount}</b> 个任务</span></div>
               <div class="stack"><i style="width:${pLogs}%;background:var(--info)"></i><i style="width:${pStages}%;background:color-mix(in srgb,var(--info) 50%,transparent)"></i><i style="width:${pMeta}%;background:var(--text3);opacity:.5"></i></div>
               <div class="legend"><span><i style="background:var(--info)"></i>尾部日志 ${pLogs}%</span><span><i style="background:color-mix(in srgb,var(--info) 50%,transparent)"></i>阶段与指标 ${pStages}%</span><span><i style="background:var(--text3);opacity:.5"></i>元数据 ${pMeta}%</span></div>
-              <button class="btn danger" data-action="clean-done" style="align-self:flex-start">${icon('eraser', 13)}立即清理已完成（${doneN} 条）</button>
+              <button class="btn danger" data-action="clean-done" style="align-self:flex-start">${icon('eraser', 13)}立即清理已结束（${doneN} 条）</button>
             </div>
           </div>
         </div>
@@ -890,7 +892,7 @@ function renderSettings(): string {
           </div>
         </div>
       </div>
-      <div class="dr-foot"><span>设置自动保存于本地</span><span class="mono">run-board v0.1.14</span></div>
+      <div class="dr-foot"><span>设置自动保存于本地</span><span class="mono">run-board v0.1.15</span></div>
     </aside>
   </div>`;
 }
@@ -1024,9 +1026,25 @@ function render(): void {
     }
   }
 
+  const prevHl = appEl.querySelector('.hl') as HTMLElement | null;
+  const prevHlKey = prevHl?.dataset.key || '';
+  const prevHlCount = prevHl?.children.length ?? 0;
+  const prevHlScrollTop = prevHl?.scrollTop ?? 0;
+  const prevHlAtBottom =
+    !prevHl || prevHl.scrollTop + prevHl.clientHeight >= prevHl.scrollHeight - 24;
+
   appEl.dataset.layout = state.layout;
   appEl.dataset.view = state.view;
   patch(appEl, renderApp());
+  const hl = appEl.querySelector('.hl') as HTMLElement | null;
+  if (hl) {
+    const hlKey = hl.dataset.key || '';
+    if (hlKey !== prevHlKey || (prevHlAtBottom && hl.children.length !== prevHlCount)) {
+      hl.scrollTop = hl.scrollHeight;
+    } else if (!prevHlAtBottom) {
+      hl.scrollTop = prevHlScrollTop;
+    }
+  }
   const log = appEl.querySelector('.log') as HTMLElement | null;
   if (log && state.autoScroll) {
     if (log.scrollTop + log.clientHeight < log.scrollHeight - 2) {
@@ -1080,7 +1098,7 @@ function render(): void {
 /* =====================================================================
    MCP APP CLIENT & DATA SYNC
    ===================================================================== */
-const app = new App({ name: 'Run Board', version: '0.1.14' });
+const app = new App({ name: 'Run Board', version: '0.1.15' });
 let isFetching = false;
 let pollTimer: number | null = null;
 let fetchingLogId: string | null = null;
@@ -1247,9 +1265,9 @@ function deleteTask(id: string): void {
 }
 
 function cleanDone(): void {
-  const victims = state.tasks.filter((t) => t.status === 'done' && !t.pinned);
+  const victims = state.tasks.filter((t) => (t.status === 'done' || t.status === 'failed') && !t.pinned);
   if (!victims.length) {
-    showToast('没有可清理的已完成任务');
+    showToast('没有可清理的已结束任务');
     return;
   }
   const snapshot = state.tasks.slice();
@@ -1264,7 +1282,7 @@ function cleanDone(): void {
     if (res?.deleted?.length) restoreList = res.deleted;
     refreshState();
   });
-  showToast(`已清理 ${victims.length} 个已完成任务（置顶保留）`, () => {
+  showToast(`已清理 ${victims.length} 个已结束任务（进行中与置顶保留）`, () => {
     state.tasks = snapshot;
     callTool('rb_restore_tasks', { tasks: restoreList }).then(() => refreshState());
   });
