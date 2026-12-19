@@ -12,7 +12,14 @@ export interface LogWatchRule {
   mode?: 'auto' | 'ratio' | 'pct';
 }
 
+export interface ProgressSample {
+  p: number;
+  ts: number;
+}
+
 export interface ProgressRateState {
+  samples?: ProgressSample[];
+  zeroTs?: number;
   lastP: number;
   lastTs: number;
   emaRate?: number;
@@ -39,6 +46,8 @@ export interface StageChild {
   status: StageStatus;
   meta?: string;
   progress?: number | null;
+  startedAt?: number;
+  dur?: number | null;
 }
 
 export interface TaskStage {

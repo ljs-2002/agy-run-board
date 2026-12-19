@@ -715,8 +715,10 @@ export function applyRbPayload(
   return { changed: true, suppressedLog: true };
 }
 
-const EMA_ALPHA = 0.3;
-const EMA_MIN_DT_MS = 500;
+const RATE_WINDOW_MS = 60_000;
+const RATE_SAMPLE_GAP_MS = 1_500;
+const RATE_MIN_WINDOW_MS = 1_000;
+const RATE_MAX_SAMPLES = 40;
 
 function updateRateAndEstimateEta(
   prev: ProgressRateState | undefined,
@@ -734,39 +736,73 @@ function updateRateAndEstimateEta(
   }
   if (p <= 0) {
     return {
-      rate: { lastP: 0, lastTs: startedAt != null && startedAt <= now ? startedAt : now },
+      rate: {
+        samples: [],
+        zeroTs: now,
+        lastP: 0,
+        lastTs: now,
+      },
       eta: undefined,
     };
   }
 
-  let state: ProgressRateState;
-  if (!prev || p < prev.lastP - 1e-6) {
-    if (startedAt != null && now - startedAt >= minInitialSec * 1000) {
-      state = { lastP: 0, lastTs: startedAt };
+  const reset = !prev || p < prev.lastP - 1e-6;
+  const samples = reset
+    ? []
+    : prev.samples
+      ? prev.samples.map((s) => ({ p: s.p, ts: s.ts }))
+      : prev.lastP > 0
+        ? [{ p: prev.lastP, ts: prev.lastTs }]
+        : [];
+  const zeroTs = reset
+    ? !prev && startedAt != null && startedAt <= now
+      ? startedAt
+      : undefined
+    : prev.zeroTs ?? (startedAt != null && startedAt <= now ? startedAt : undefined);
+
+  if (samples.length === 0 || p > samples[samples.length - 1].p + 1e-6) {
+    if (samples.length >= 2 && now - samples[samples.length - 2].ts < RATE_SAMPLE_GAP_MS) {
+      samples[samples.length - 1] = { p, ts: now };
     } else {
-      return { rate: { lastP: p, lastTs: now }, eta: undefined };
-    }
-  } else {
-    state = { ...prev };
-  }
-
-  const dp = p - state.lastP;
-  const dtMs = now - state.lastTs;
-  if (dp > 1e-6) {
-    const minDt = state.emaRate == null ? minInitialSec * 1000 : EMA_MIN_DT_MS;
-    if (dtMs >= minDt) {
-      const instRate = dp / (dtMs / 1000);
-      if (Number.isFinite(instRate) && instRate > 0) {
-        state.emaRate =
-          state.emaRate == null ? instRate : EMA_ALPHA * instRate + (1 - EMA_ALPHA) * state.emaRate;
-      }
-      state.lastP = p;
-      state.lastTs = now;
+      samples.push({ p, ts: now });
     }
   }
 
-  if (state.emaRate != null && state.emaRate > 0) {
-    return { rate: state, eta: Math.max(1, Math.round((1 - p) / state.emaRate)) };
+  while (
+    samples.length > 2 &&
+    (now - samples[1].ts >= RATE_WINDOW_MS || samples.length > RATE_MAX_SAMPLES)
+  ) {
+    samples.shift();
+  }
+
+  let recentRate = reset ? undefined : prev.emaRate;
+  const first = samples[0];
+  const last = samples[samples.length - 1];
+  const windowDtMs = first && last ? last.ts - first.ts : 0;
+  const windowDp = first && last ? last.p - first.p : 0;
+
+  if (samples.length >= 2 && windowDp > 1e-6 && windowDtMs >= RATE_MIN_WINDOW_MS) {
+    const wRate = windowDp / (windowDtMs / 1000);
+    if (Number.isFinite(wRate) && wRate > 0) {
+      recentRate = wRate;
+    }
+  } else if (recentRate == null && zeroTs != null && now - zeroTs >= minInitialSec * 1000) {
+    const initRate = p / ((now - zeroTs) / 1000);
+    if (Number.isFinite(initRate) && initRate > 0) {
+      recentRate = initRate;
+    }
+  }
+
+  const state: ProgressRateState = {
+    samples,
+    ...(zeroTs != null ? { zeroTs } : {}),
+    lastP: last ? last.p : p,
+    lastTs: last ? last.ts : now,
+    ...(recentRate != null ? { emaRate: recentRate } : {}),
+  };
+
+  if (recentRate != null && recentRate > 0) {
+    return { rate: state, eta: Math.max(1, Math.round((1 - p) / recentRate)) };
   }
   return { rate: state, eta: undefined };
 }
@@ -785,10 +821,39 @@ function estimateEtaSec(
   return Math.max(1, Math.round((elapsedS * (1 - progress)) / progress));
 }
 
+function subLabelBase(label: string | undefined): string {
+  if (!label) return '';
+  return label
+    .replace(/\(\s*\d[\d,]*\s*\/\s*\d[\d,]*[^)]*\)/g, '')
+    .replace(/\[\s*\d[\d,]*\s*\/\s*\d[\d,]*[^\]]*\]/g, '')
+    .replace(/\b\d[\d,]*\s*\/\s*\d[\d,]*[A-Za-z]?\b/g, '')
+    .replace(/\s+/g, ' ')
+    .trim();
+}
+
+function closeStaleFoldedChildren(stage: TaskStage, activeLabel: string | undefined, now: number): void {
+  if (stage.childMode !== 'list' || !Array.isArray(stage.children)) return;
+  const activeBase = subLabelBase(activeLabel);
+  for (const c of stage.children) {
+    if (c.status !== 'running') continue;
+    const cBase = subLabelBase(c.label) || c.label;
+    if (
+      !activeBase ||
+      (activeBase !== cBase && !activeBase.startsWith(`${cBase} · `) && activeLabel !== c.label)
+    ) {
+      c.status = 'done';
+      c.progress = null;
+      if (c.dur == null && c.startedAt != null) {
+        c.dur = Math.max(1, Math.round((now - c.startedAt) / 1000));
+      }
+    }
+  }
+}
+
 function foldNestedStage(parent: TaskStage, stIn: Record<string, unknown>, now: number): void {
   const childName = String(stIn.name || '').trim();
   if (!childName) return;
-  const childStatus: StageStatus = VALID_STAGE_STATUSES.has(stIn.status as StageStatus)
+  let childStatus: StageStatus = VALID_STAGE_STATUSES.has(stIn.status as StageStatus)
     ? (stIn.status as StageStatus)
     : 'running';
 
@@ -802,34 +867,44 @@ function foldNestedStage(parent: TaskStage, stIn: Record<string, unknown>, now: 
       childProgress = clamp01((Number(r.cur) || 0) / total);
     }
   }
+  if (childStatus === 'running' && childProgress != null && childProgress >= 1) {
+    childStatus = 'done';
+  }
 
   if (!Array.isArray(parent.children)) {
     parent.children = [];
     parent.childMode = 'list';
   }
-  if (childStatus === 'running') {
-    for (const c of parent.children) {
-      if (c.label !== childName && c.status === 'running') {
-        c.status = 'done';
-        c.progress = null;
-      }
-    }
+  if (childStatus === 'running' || childStatus === 'done') {
+    closeStaleFoldedChildren(parent, childName, now);
   }
 
   const existing = parent.children.find((c) => c.label === childName);
   const meta =
     typeof stIn.metric === 'string' && stIn.metric.trim() ? stIn.metric.trim() : existing?.meta;
+  const explicitDur = typeof stIn.dur === 'number' && Number.isFinite(stIn.dur) ? stIn.dur : undefined;
   if (existing) {
     existing.status = childStatus;
     existing.meta = meta;
     existing.progress =
       childStatus === 'running' ? (childProgress !== undefined ? childProgress : existing.progress ?? null) : null;
+    if (childStatus === 'running' && existing.startedAt == null) {
+      existing.startedAt = now;
+    } else if (childStatus === 'done' || childStatus === 'failed') {
+      if (explicitDur !== undefined) {
+        existing.dur = explicitDur;
+      } else if (existing.dur == null && existing.startedAt != null) {
+        existing.dur = Math.max(1, Math.round((now - existing.startedAt) / 1000));
+      }
+    }
   } else {
     parent.children.push({
       label: childName,
       status: childStatus,
       meta,
       progress: childStatus === 'running' ? (childProgress ?? null) : null,
+      ...(childStatus === 'running' ? { startedAt: now } : {}),
+      ...(explicitDur !== undefined ? { dur: explicitDur } : {}),
     });
   }
 
@@ -877,7 +952,9 @@ function parseStageSub(raw: unknown, prev: StageSubProgress | null | undefined, 
     };
   }
   const nextLabel = typeof s.label === 'string' ? s.label : undefined;
-  const labelMismatch = Boolean(nextLabel && prev?.label && nextLabel !== prev.label);
+  const prevBase = subLabelBase(prev?.label);
+  const nextBase = subLabelBase(nextLabel);
+  const labelMismatch = Boolean(nextBase && prevBase && nextBase !== prevBase);
   const progress =
     s.progress !== undefined
       ? normalizeProgress(s.progress)
@@ -891,9 +968,7 @@ function parseStageSub(raw: unknown, prev: StageSubProgress | null | undefined, 
     !labelMismatch &&
     (round && prev?.round
       ? prev.round.unit.toLowerCase() === round.unit.toLowerCase() && round.cur >= prev.round.cur
-      : !round &&
-        !prev?.round &&
-        Boolean(nextLabel && prev?.label === nextLabel) &&
+      : Boolean(nextBase && prevBase === nextBase) &&
         (progress == null || progress >= (prev?.progress ?? 0)));
   const startedAt = sameLoop && prev?.startedAt ? prev.startedAt : now;
   const { rate, eta: emaEta } = updateRateAndEstimateEta(
@@ -1282,7 +1357,7 @@ function mergeStagePatch(target: TaskStage, patch: Record<string, unknown>, now:
       target.eta = undefined;
       target.sub = undefined;
       target.rate = undefined;
-    } else if (nextStatus === 'done' && target.dur == null && target.startedAt) {
+    } else if ((nextStatus === 'done' || nextStatus === 'failed') && target.dur == null && target.startedAt) {
       target.dur = Math.max(1, Math.round((now - target.startedAt) / 1000));
     }
     target.status = nextStatus;
@@ -1295,6 +1370,19 @@ function mergeStagePatch(target: TaskStage, patch: Record<string, unknown>, now:
           if (c.status === 'running') {
             c.status = 'done';
             c.progress = null;
+            if (c.dur == null && c.startedAt != null) {
+              c.dur = Math.max(1, Math.round((now - c.startedAt) / 1000));
+            }
+          }
+        }
+      }
+    } else if (nextStatus === 'failed' && Array.isArray(target.children)) {
+      for (const c of target.children) {
+        if (c.status === 'running') {
+          c.status = 'failed';
+          c.progress = null;
+          if (c.dur == null && c.startedAt != null) {
+            c.dur = Math.max(1, Math.round((now - c.startedAt) / 1000));
           }
         }
       }
@@ -1347,6 +1435,7 @@ function mergeStagePatch(target: TaskStage, patch: Record<string, unknown>, now:
   if (patch.sub !== undefined) {
     target.sub = parseStageSub(patch.sub, target.sub, now);
     target.rbManaged = true;
+    closeStaleFoldedChildren(target, target.sub?.label, now);
   } else if (typeof patch.metric === 'string') {
     extractMetricSub(target, patch.metric, now);
   }

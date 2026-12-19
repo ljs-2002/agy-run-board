@@ -832,6 +832,7 @@ test('folds undeclared inner named stages into active declared parent stage sub 
       status: 'running',
       meta: 'D s0[day30] 364/1038B acc=89.4%',
       progress: 0.35,
+      startedAt: t0 + 10_000,
     },
   ]);
 
@@ -845,9 +846,138 @@ test('folds undeclared inner named stages into active declared parent stage sub 
   assert.equal(task.stages[1].status, 'running');
   assert.equal(task.stages[1].sub, undefined);
   assert.equal(task.stages[1].children?.[0].status, 'done');
+  assert.equal(task.stages[1].children?.[0].dur, 10);
   assert.equal(task.stages[1].children?.[0].meta, 'OW_F1=72.47%');
 
   // Finishing parent stage explicitly completes it
   parser.parseLine(task, '@@RB {"stage":{"index":1,"status":"done"}}', t0 + 25_000);
   assert.equal(task.stages[1].status, 'done');
+});
+
+test('auto-closes folded children at 100% progress and when parent sub switches to another task', () => {
+  const parser = new LineTelemetryParser();
+  const t0 = 1_000_000;
+  const task = makeTask({
+    createdAt: t0,
+    startedAt: t0,
+    stages: [],
+    stagePlan: 'declared',
+  });
+
+  parser.parseLine(
+    task,
+    '@@RB {"stages":[{"name":"Swallow_OW","status":"running"}]}',
+    t0,
+  );
+
+  // Case 1: Folded child hits 100% (1038/1038) without explicit status:"done"
+  parser.parseLine(
+    task,
+    '@@RB {"stage":{"name":"Swallow_OW-refs","status":"running","round":{"cur":500,"total":1038,"unit":"Batch"},"metric":"ref RhoSwitch 500/1038B"}}',
+    t0 + 5_000,
+  );
+  assert.equal(task.stages[0].children?.[0].status, 'running');
+  assert.ok(task.stages[0].children?.[0].progress > 0.4 && task.stages[0].children?.[0].progress < 0.6);
+
+  parser.parseLine(
+    task,
+    '@@RB {"stage":{"name":"Swallow_OW-refs","status":"running","round":{"cur":1038,"total":1038,"unit":"Batch"},"metric":"ref RhoSwitch 1038/1038B acc=65.5%"}}',
+    t0 + 10_000,
+  );
+  assert.equal(task.stages[0].children?.[0].status, 'done');
+  assert.equal(task.stages[0].children?.[0].progress, null);
+  assert.equal(task.stages[0].children?.[0].meta, 'ref RhoSwitch 1038/1038B acc=65.5%');
+  assert.equal(task.stages[0].sub, undefined);
+
+  // Case 2: Another folded child stays incomplete (<100%), then parent stage switches sub to A123_flat_gmm
+  parser.parseLine(
+    task,
+    '@@RB {"stage":{"name":"Swallow_OW-warm","status":"running","round":{"cur":400,"total":1038,"unit":"Batch"}}}',
+    t0 + 15_000,
+  );
+  assert.equal(task.stages[0].children?.[1].status, 'running');
+
+  parser.parseLine(
+    task,
+    '@@RB {"stage":{"name":"Swallow_OW","round":{"cur":2980,"total":4152,"unit":"Batch"},"sub":{"label":"A123_flat_gmm","round":{"cur":904,"total":1038,"unit":"Batch"}}}}',
+    t0 + 20_000,
+  );
+  assert.equal(task.stages[0].sub?.label, 'A123_flat_gmm');
+  assert.equal(task.stages[0].children?.[1].status, 'done');
+  assert.equal(task.stages[0].children?.[1].progress, null);
+  assert.equal(task.stages[0].children?.[0].dur, 5);
+  assert.equal(task.stages[0].children?.[1].dur, 5);
+});
+
+test('sliding-window ETA drops cold-start feature loading on second tick, tracks speed shifts, and preserves sub startedAt across dynamic counter labels', () => {
+  const parser = new LineTelemetryParser();
+  const t0 = 2_000_000;
+  const task = makeTask({
+    createdAt: t0,
+    startedAt: t0,
+    stages: [{ name: 'Holmes_OW_s0', status: 'running', startedAt: t0, progress: 0 }],
+    stagePlan: 'declared',
+  });
+
+  // 180s feature loading -> first batch update at t0+185s (5% done)
+  parser.parseLine(task, '@@RB {"stage":{"index":0,"progress":0.05}}', t0 + 185_000);
+  assert.ok(task.stages[0].eta > 3000, `initial fallback should reflect elapsed, got ${task.stages[0].eta}`);
+
+  // Second batch 5s later (+1.5% -> true pace 0.003/s, remaining 0.935 / 0.003 = ~312s = 5.2 min)
+  parser.parseLine(task, '@@RB {"stage":{"index":0,"progress":0.065}}', t0 + 190_000);
+  assert.ok(
+    task.stages[0].eta >= 305 && task.stages[0].eta <= 320,
+    `sliding window must drop cold-start load immediately on 2nd tick (~312s), got ${task.stages[0].eta}`,
+  );
+
+  // Mid-run speed shift: run at 0.003/s up to t0+250s, then double to 0.006/s for >60s window
+  let t = t0 + 190_000;
+  let p = 0.065;
+  for (let i = 0; i < 6; i++) {
+    t += 10_000;
+    p += 0.03;
+    parser.parseLine(task, `@@RB {"stage":{"index":0,"progress":${p.toFixed(4)}}}`, t);
+  }
+  // Now shift speed to 0.006/s (0.06 per 10s) for 70s so the 60s window fully transitions
+  for (let i = 0; i < 7; i++) {
+    t += 10_000;
+    p += 0.06;
+    parser.parseLine(task, `@@RB {"stage":{"index":0,"progress":${p.toFixed(4)}}}`, t);
+  }
+  const expectedRem = Math.round((1 - p) / 0.006);
+  assert.ok(
+    Math.abs(task.stages[0].eta - expectedRem) <= 2,
+    `60s sliding window should fully converge to new speed (~${expectedRem}s), got ${task.stages[0].eta}`,
+  );
+
+  // Dynamic counter inside sub.label must NOT reset sub.startedAt or window rate
+  const subTask = makeTask({
+    createdAt: t0,
+    startedAt: t0,
+    stages: [{ name: 'Swallow_OW', status: 'running', startedAt: t0, progress: 0 }],
+    stagePlan: 'declared',
+  });
+  parser.parseLine(
+    subTask,
+    '@@RB {"stage":{"index":0,"progress":0.1,"sub":{"label":"A123_flat_gmm (100/1000 Batch)","progress":0.1}}}',
+    t0 + 10_000,
+  );
+  const subStart = subTask.stages[0].sub?.startedAt;
+  assert.equal(subStart, t0 + 10_000);
+
+  parser.parseLine(
+    subTask,
+    '@@RB {"stage":{"index":0,"progress":0.2,"sub":{"label":"A123_flat_gmm (200/1000 Batch)","progress":0.2}}}',
+    t0 + 15_000,
+  );
+  assert.equal(subTask.stages[0].sub?.startedAt, subStart, 'same base label must preserve sub.startedAt');
+  assert.equal(subTask.stages[0].sub?.eta, 40, 'sub window rate should compute (0.8 / (0.1/5s)) = 40s');
+
+  // Switching to a genuinely different sub-stage label resets startedAt cleanly
+  parser.parseLine(
+    subTask,
+    '@@RB {"stage":{"index":0,"progress":0.25,"sub":{"label":"B456_other (50/1000 Batch)","progress":0.05}}}',
+    t0 + 25_000,
+  );
+  assert.equal(subTask.stages[0].sub?.startedAt, t0 + 25_000);
 });

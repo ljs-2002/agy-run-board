@@ -581,11 +581,18 @@ function renderResources(t: TaskRecord): string {
   return '';
 }
 
+function liveElapsedSec(startedAt: number | undefined): number | null {
+  if (startedAt == null || !Number.isFinite(startedAt)) return null;
+  return Math.max(0, Math.floor((Date.now() - startedAt) / 1000));
+}
+
 function stageMeta(st: TaskStage): string[] {
   const p: string[] = [];
   if (st.status === 'running') {
     if (st.round) p.push(roundText(st));
     if (st.progress != null) p.push(pct(st.progress));
+    const el = liveElapsedSec(st.startedAt);
+    if (el != null) p.push('已用 ' + fmtDur(el));
     const { eta: stEta } = liveEta(st.eta, st.progressUpdatedAt, true);
     if (stEta > 0) p.push('ETA ' + fmtEta(stEta));
   } else if (st.status === 'done') {
@@ -649,9 +656,15 @@ function renderStages(t: TaskRecord): string {
               const boxProg = box ? box.progress : st.progress;
               const boxEtaRaw = box ? box.eta : st.eta;
               const boxUpdatedAt = box ? box.progressUpdatedAt : st.progressUpdatedAt;
+              const boxEl = liveElapsedSec(box ? box.startedAt : st.startedAt);
               const { eta: boxEta, stale: boxStale } = liveEta(boxEtaRaw, boxUpdatedAt, true);
+              const boxStats = [
+                boxProg != null ? pct(boxProg) : '—',
+                ...(boxEl != null ? ['已用 ' + fmtDur(boxEl)] : []),
+                ...(boxStale ? ['等待更新'] : boxEta > 0 ? ['ETA ' + fmtEta(boxEta)] : []),
+              ].join(' · ');
               return `<div class="stg-run">
-        <div class="stg-run-h mono"><span><b>${esc(boxLabel)}</b></span><span>${boxProg != null ? pct(boxProg) : '—'}${boxStale ? ' · 等待更新' : boxEta > 0 ? ' · ETA ' + fmtEta(boxEta) : ''}</span></div>
+        <div class="stg-run-h mono"><span><b>${esc(boxLabel)}</b></span><span>${boxStats}</span></div>
         ${bar(boxProg, 'info')}
         ${st.metric ? `<div class="stg-run-m mono">最新 · ${esc(st.metric)}</div>` : ''}
       </div>`;
@@ -659,12 +672,22 @@ function renderStages(t: TaskRecord): string {
           : '';
       const kids = open
         ? `<ul class="sub" data-key="sub-${i}">${st.children!
-            .map(
-              (c) => `<li class="sub-it st-${c.status}">
-        <span class="md"></span><span class="lb">${esc(c.label)}</span><span class="mt mono">${esc(c.meta || (c.status === 'pending' ? '待执行' : ''))}</span>
+            .map((c) => {
+              const parts: string[] = [];
+              if (c.meta) parts.push(c.meta);
+              if (c.status === 'running') {
+                const el = liveElapsedSec(c.startedAt);
+                if (el != null) parts.push('已用 ' + fmtDur(el));
+              } else if ((c.status === 'done' || c.status === 'failed') && c.dur != null) {
+                parts.push(fmtDur(c.dur));
+              } else if (c.status === 'pending' && !parts.length) {
+                parts.push('待执行');
+              }
+              return `<li class="sub-it st-${c.status}">
+        <span class="md"></span><span class="lb">${esc(c.label)}</span><span class="mt mono">${esc(parts.join(' · '))}</span>
         ${c.status === 'running' && c.progress != null ? bar(c.progress, 'info') : ''}
-      </li>`,
-            )
+      </li>`;
+            })
             .join('')}</ul>`
         : '';
       return `<li class="stg st-${st.status} ${open ? 'open' : ''}" data-key="stg-${i}">
